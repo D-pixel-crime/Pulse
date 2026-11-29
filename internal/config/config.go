@@ -26,14 +26,14 @@ const (
 	MinDBMaxConns            = 1
 	MaxDBMaxConns            = 20
 
-	MinAPIKeyLength = 32
+	MinAdminKeyLength = 32
 )
 
 // Config holds runtime configuration for the Pulse application.
 type Config struct {
 	AppAddr               string        `json:"app_addr"`
 	DatabaseURL           string        `json:"database_url"`
-	APIKey                string        `json:"-"`
+	AdminKey              string        `json:"-"`
 	WorkerCount           int           `json:"worker_count"`
 	SchedulerPollInterval time.Duration `json:"scheduler_poll_interval"`
 	DBMaxConns            int           `json:"db_max_conns"`
@@ -86,8 +86,8 @@ func LoadWithLookup(lookup func(string) (string, bool)) (*Config, error) {
 		}
 		cfg.DBMaxConns = n
 	}
-	if val, ok := lookup("PULSE_API_KEY"); ok {
-		cfg.APIKey = strings.TrimSpace(val)
+	if val, ok := lookup("PULSE_ADMIN_KEY"); ok {
+		cfg.AdminKey = strings.TrimSpace(val)
 	}
 
 	if err := cfg.Validate(); err != nil {
@@ -140,11 +140,11 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("DB_MAX_CONNS must be between %d and %d, got %d", MinDBMaxConns, MaxDBMaxConns, c.DBMaxConns)
 	}
 
-	if c.APIKey == "" {
-		return errors.New("PULSE_API_KEY must not be empty")
+	if c.AdminKey == "" {
+		return errors.New("PULSE_ADMIN_KEY must not be empty")
 	}
-	if len(c.APIKey) < MinAPIKeyLength {
-		return fmt.Errorf("PULSE_API_KEY must be at least %d characters, got %d", MinAPIKeyLength, len(c.APIKey))
+	if len(c.AdminKey) < MinAdminKeyLength {
+		return fmt.Errorf("PULSE_ADMIN_KEY must be at least %d characters, got %d", MinAdminKeyLength, len(c.AdminKey))
 	}
 
 	return nil

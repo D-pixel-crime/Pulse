@@ -13,7 +13,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"pulse/internal/config"
+	"pulse/internal/store"
 )
 
 const (
@@ -51,95 +54,136 @@ func (rc *responseCapture) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// Router wraps http.ServeMux to guarantee consistent JSON error formatting for 404 Not Found
-// and 405 Method Not Allowed responses across the entire API surface, and enforces service-to-service
-// Bearer authentication for all /api/v1/ routes while keeping health probes (/healthz, /readyz) public.
-type Router struct {
-	mux        *http.ServeMux
-	logger     *slog.Logger
-	apiKeyHash [32]byte
-	hasAPIKey  bool
+// RouterConfig configures dependencies and credentials for constructing an API Router.
+type RouterConfig struct {
+	Logger       *slog.Logger
+	MonitorRepo  MonitorRepository
+	AdminRepo    AdminRepository
+	ClientAuth   ClientAuthenticator
+	ReadyChecker ReadyChecker
+	AdminKey     string
 }
 
-// NewRouterWithRepo constructs a configured router including monitor CRUD routes when repo is non-nil
-// and protects all /api/v1/ routes with the provided apiKey.
-func NewRouterWithRepo(logger *slog.Logger, repo MonitorRepository, apiKey string, checkers ...ReadyChecker) http.Handler {
+// Router wraps http.ServeMux to guarantee consistent JSON error formatting for 404 Not Found
+// and 405 Method Not Allowed responses across the entire API surface, and enforces strict
+// authentication boundaries:
+//   - /healthz and /readyz are public
+//   - /api/v1/admin/* requires PULSE_ADMIN_KEY
+//   - all other /api/v1/* routes require a valid, active client API key stored in PostgreSQL
+type Router struct {
+	mux          *http.ServeMux
+	logger       *slog.Logger
+	adminKeyHash [32]byte
+	hasAdminKey  bool
+	clientAuth   ClientAuthenticator
+}
+
+// NewRouter constructs a configured HTTP router with explicit admin and client authentication boundaries.
+func NewRouter(cfg RouterConfig) http.Handler {
+	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	var checker ReadyChecker
-	if len(checkers) > 0 {
-		checker = checkers[0]
-	}
-
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", HealthzHandler())
-	mux.HandleFunc("GET /readyz", ReadyzHandler(checker))
+	mux.HandleFunc("GET /readyz", ReadyzHandler(cfg.ReadyChecker))
 
-	if repo != nil {
-		RegisterMonitorRoutes(mux, repo, logger)
+	if cfg.AdminRepo != nil {
+		RegisterAdminRoutes(mux, cfg.AdminRepo, logger)
+	}
+	if cfg.MonitorRepo != nil {
+		RegisterMonitorRoutes(mux, cfg.MonitorRepo, logger)
 	}
 
-	var apiKeyHash [32]byte
-	var hasAPIKey bool
-	if len(apiKey) >= config.MinAPIKeyLength {
-		apiKeyHash = sha256.Sum256([]byte(apiKey))
-		hasAPIKey = true
+	var adminKeyHash [32]byte
+	var hasAdminKey bool
+	if len(cfg.AdminKey) >= config.MinAdminKeyLength {
+		adminKeyHash = sha256.Sum256([]byte(cfg.AdminKey))
+		hasAdminKey = true
 	}
 
 	return &Router{
-		mux:        mux,
-		logger:     logger,
-		apiKeyHash: apiKeyHash,
-		hasAPIKey:  hasAPIKey,
+		mux:          mux,
+		logger:       logger,
+		adminKeyHash: adminKeyHash,
+		hasAdminKey:  hasAdminKey,
+		clientAuth:   cfg.ClientAuth,
 	}
 }
 
-// authenticateBearer validates that the incoming request contains an Authorization: Bearer <token>
-// header matching the configured API key using subtle.ConstantTimeCompare on fixed-size SHA-256 digests.
-// Neither the key nor header is ever logged.
-func (rt *Router) authenticateBearer(r *http.Request) bool {
-	if !rt.hasAPIKey {
+func (rt *Router) authenticateAdmin(r *http.Request) bool {
+	if !rt.hasAdminKey {
 		return false
 	}
 
-	var authHeaders []string
-	for k, v := range r.Header {
-		if strings.EqualFold(k, "Authorization") {
-			authHeaders = append(authHeaders, v...)
-		}
-	}
-	if len(authHeaders) != 1 {
-		return false
-	}
-
-	parts := strings.Fields(authHeaders[0])
-	if len(parts) != 2 {
-		return false
-	}
-	if !strings.EqualFold(parts[0], "Bearer") {
-		return false
-	}
-	token := parts[1]
-	if token == "" {
+	token, ok := ExtractBearerToken(r)
+	if !ok {
 		return false
 	}
 
 	suppliedHash := sha256.Sum256([]byte(token))
-	return subtle.ConstantTimeCompare(suppliedHash[:], rt.apiKeyHash[:]) == 1
+	return subtle.ConstantTimeCompare(suppliedHash[:], rt.adminKeyHash[:]) == 1
+}
+
+func (rt *Router) authenticateClient(r *http.Request) (uuid.UUID, int, string) {
+	token, ok := ExtractBearerToken(r)
+	if !ok {
+		return uuid.Nil, http.StatusUnauthorized, "unauthorized"
+	}
+
+	keyID, err := ParseClientAPIKey(token)
+	if err != nil {
+		return uuid.Nil, http.StatusUnauthorized, "unauthorized"
+	}
+
+	if rt.clientAuth == nil {
+		rt.logger.Error("client authentication store is not configured")
+		return uuid.Nil, http.StatusServiceUnavailable, "authentication service unavailable"
+	}
+
+	authKey, err := rt.clientAuth.GetActiveAPIKeyByID(r.Context(), keyID)
+	if err != nil {
+		if errors.Is(err, store.ErrAPIKeyNotFound) {
+			return uuid.Nil, http.StatusUnauthorized, "unauthorized"
+		}
+		rt.logger.Error("client authentication lookup failed", slog.String("error", err.Error()))
+		return uuid.Nil, http.StatusServiceUnavailable, "authentication service unavailable"
+	}
+
+	suppliedHash := sha256.Sum256([]byte(token))
+	if authKey == nil || len(authKey.KeyHash) != sha256.Size || authKey.ClientID == uuid.Nil {
+		return uuid.Nil, http.StatusUnauthorized, "unauthorized"
+	}
+	if subtle.ConstantTimeCompare(suppliedHash[:], authKey.KeyHash) != 1 {
+		return uuid.Nil, http.StatusUnauthorized, "unauthorized"
+	}
+
+	return authKey.ClientID, 0, ""
 }
 
 // ServeHTTP dispatches requests to registered routes or produces standard JSON error responses.
-// It intercepts all /api/v1/ routes to enforce Bearer token authentication.
+// It intercepts /api/v1/admin/* for administrator key authentication and all other /api/v1/*
+// routes for PostgreSQL-backed per-client API key authentication.
 func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cleanedPath := path.Clean(r.URL.Path)
-	if cleanedPath == "/api/v1" || strings.HasPrefix(cleanedPath, "/api/v1/") {
-		if !rt.authenticateBearer(r) {
+
+	if cleanedPath == "/api/v1/admin" || strings.HasPrefix(cleanedPath, "/api/v1/admin/") {
+		if !rt.authenticateAdmin(r) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}
+	} else if cleanedPath == "/api/v1" || strings.HasPrefix(cleanedPath, "/api/v1/") {
+		clientID, errStatus, errMsg := rt.authenticateClient(r)
+		if errStatus != 0 {
+			if errStatus == http.StatusUnauthorized {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+			}
+			writeError(w, errStatus, errMsg)
+			return
+		}
+		r = r.WithContext(WithClientID(r.Context(), clientID))
 	}
 
 	h, pattern := rt.mux.Handler(r)
@@ -167,17 +211,34 @@ type Server struct {
 	listener        net.Listener
 	readyChecker    ReadyChecker
 	monitorRepo     MonitorRepository
-	apiKey          string
+	adminRepo       AdminRepository
+	clientAuth      ClientAuthenticator
+	adminKey        string
+	customHandler   bool
 }
 
 // Option provides functional options for configuring a Server instance.
 type Option func(*Server)
 
-// WithAPIKey configures the service-to-service Bearer token for protecting /api/v1/ routes.
-func WithAPIKey(key string) Option {
+func (s *Server) rebuildRouter() {
+	if s.customHandler {
+		return
+	}
+	s.httpServer.Handler = NewRouter(RouterConfig{
+		Logger:       s.logger,
+		MonitorRepo:  s.monitorRepo,
+		AdminRepo:    s.adminRepo,
+		ClientAuth:   s.clientAuth,
+		ReadyChecker: s.readyChecker,
+		AdminKey:     s.adminKey,
+	})
+}
+
+// WithAdminKey configures the administrator Bearer token protecting /api/v1/admin/* routes.
+func WithAdminKey(key string) Option {
 	return func(s *Server) {
-		s.apiKey = key
-		s.httpServer.Handler = NewRouterWithRepo(s.logger, s.monitorRepo, s.apiKey, s.readyChecker)
+		s.adminKey = key
+		s.rebuildRouter()
 	}
 }
 
@@ -185,15 +246,31 @@ func WithAPIKey(key string) Option {
 func WithReadyChecker(checker ReadyChecker) Option {
 	return func(s *Server) {
 		s.readyChecker = checker
-		s.httpServer.Handler = NewRouterWithRepo(s.logger, s.monitorRepo, s.apiKey, checker)
+		s.rebuildRouter()
 	}
 }
 
-// WithMonitorRepository configures the repository for monitor CRUD routes.
+// WithMonitorRepository configures the repository for tenant-scoped monitor CRUD routes.
 func WithMonitorRepository(repo MonitorRepository) Option {
 	return func(s *Server) {
 		s.monitorRepo = repo
-		s.httpServer.Handler = NewRouterWithRepo(s.logger, repo, s.apiKey, s.readyChecker)
+		s.rebuildRouter()
+	}
+}
+
+// WithAdminRepository configures the repository for administrator client and API-key routes.
+func WithAdminRepository(repo AdminRepository) Option {
+	return func(s *Server) {
+		s.adminRepo = repo
+		s.rebuildRouter()
+	}
+}
+
+// WithClientAuthenticator configures the PostgreSQL-backed lookup for client Bearer API keys.
+func WithClientAuthenticator(auth ClientAuthenticator) Option {
+	return func(s *Server) {
+		s.clientAuth = auth
+		s.rebuildRouter()
 	}
 }
 
@@ -216,6 +293,7 @@ func WithListener(ln net.Listener) Option {
 // WithHandler overrides the default HTTP handler.
 func WithHandler(h http.Handler) Option {
 	return func(s *Server) {
+		s.customHandler = true
 		s.httpServer.Handler = h
 	}
 }
@@ -244,7 +322,7 @@ func NewServer(addr string, logger *slog.Logger, opts ...Option) *Server {
 	}
 
 	if s.httpServer.Handler == nil {
-		s.httpServer.Handler = NewRouterWithRepo(s.logger, s.monitorRepo, s.apiKey, s.readyChecker)
+		s.rebuildRouter()
 	}
 
 	return s

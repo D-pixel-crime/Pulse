@@ -95,13 +95,19 @@ func New(cfg *config.Config, logger *slog.Logger, opts ...Option) (*App, error) 
 			readyChecker = appInstance.db
 		}
 		var monitorRepo api.MonitorRepository
+		var adminRepo api.AdminRepository
+		var clientAuth api.ClientAuthenticator
 		if appInstance.store != nil {
 			monitorRepo = appInstance.store
+			adminRepo = appInstance.store
+			clientAuth = appInstance.store
 		}
 		appInstance.server = api.NewServer(cfg.AppAddr, logger,
-			api.WithAPIKey(cfg.APIKey),
+			api.WithAdminKey(cfg.AdminKey),
 			api.WithReadyChecker(readyChecker),
 			api.WithMonitorRepository(monitorRepo),
+			api.WithAdminRepository(adminRepo),
+			api.WithClientAuthenticator(clientAuth),
 			api.WithShutdownTimeout(appInstance.shutdownTimeout),
 		)
 	}

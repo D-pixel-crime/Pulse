@@ -51,8 +51,10 @@ var (
 )
 
 // Monitor represents a target endpoint monitored by Pulse.
+// ClientID is internal tenant ownership metadata and is excluded from public JSON responses.
 type Monitor struct {
 	ID                  uuid.UUID  `json:"id"`
+	ClientID            uuid.UUID  `json:"-"`
 	Name                string     `json:"name"`
 	URL                 string     `json:"url"`
 	IntervalSeconds     int        `json:"interval_seconds"`
@@ -73,80 +75,6 @@ type ClaimedMonitor struct {
 	Monitor        *Monitor  `json:"-"`
 	ClaimToken     uuid.UUID `json:"-"`
 	ClaimExpiresAt time.Time `json:"-"`
-}
-
-// CreateMonitorParams holds input parameters for registering a new monitor.
-type CreateMonitorParams struct {
-	Name            string `json:"name"`
-	URL             string `json:"url"`
-	IntervalSeconds int    `json:"interval_seconds"`
-	TimeoutSeconds  int    `json:"timeout_seconds"`
-}
-
-// NewMonitor validates input parameters, applies specification defaults,
-// and constructs a fresh Monitor with proper initial invariants.
-func NewMonitor(params CreateMonitorParams) (*Monitor, error) {
-	name := strings.TrimSpace(params.Name)
-	if name == "" {
-		return nil, ErrEmptyName
-	}
-	if utf8.RuneCountInString(name) > 255 {
-		return nil, ErrNameTooLong
-	}
-
-	rawURL := strings.TrimSpace(params.URL)
-	if rawURL == "" {
-		return nil, ErrEmptyURL
-	}
-	parsedURL, err := url.Parse(rawURL)
-	if err != nil || !parsedURL.IsAbs() {
-		return nil, ErrInvalidURL
-	}
-	if parsedURL.Scheme != "http" && parsedURL.Scheme != "https" {
-		return nil, ErrInvalidScheme
-	}
-	if parsedURL.User != nil {
-		return nil, ErrCredentialsInURL
-	}
-	if parsedURL.Host == "" {
-		return nil, ErrEmptyHost
-	}
-
-	interval := params.IntervalSeconds
-	if interval == 0 {
-		interval = DefaultIntervalSeconds
-	}
-	if interval < MinIntervalSeconds || interval > MaxIntervalSeconds {
-		return nil, ErrInvalidInterval
-	}
-
-	timeout := params.TimeoutSeconds
-	if timeout == 0 {
-		timeout = DefaultTimeoutSeconds
-	}
-	if timeout < MinTimeoutSeconds || timeout > MaxTimeoutSeconds {
-		return nil, ErrInvalidTimeout
-	}
-
-	if timeout > interval {
-		return nil, ErrTimeoutExceeds
-	}
-
-	now := time.Now().UTC()
-	return &Monitor{
-		ID:                  uuid.New(),
-		Name:                name,
-		URL:                 rawURL,
-		IntervalSeconds:     interval,
-		TimeoutSeconds:      timeout,
-		CurrentStatus:       StatusUnknown,
-		ConsecutiveFailures: 0,
-		LastCheckedAt:       nil,
-		LastSuccessAt:       nil,
-		NextCheckAt:         now,
-		CreatedAt:           now,
-		UpdatedAt:           now,
-	}, nil
 }
 
 // Validate checks the Monitor's fields against domain rules and database constraints.

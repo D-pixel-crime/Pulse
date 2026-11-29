@@ -2,12 +2,9 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -21,14 +18,14 @@ import (
 	"pulse/internal/store"
 )
 
-// MonitorRepository defines the data access contract required by monitor CRUD, history, and stats handlers.
+// MonitorRepository defines the tenant-scoped data access contract required by monitor CRUD, history, and stats handlers.
 type MonitorRepository interface {
-	Create(ctx context.Context, m *model.Monitor) (*model.Monitor, error)
-	GetByID(ctx context.Context, id uuid.UUID) (*model.Monitor, error)
-	List(ctx context.Context, limit int, cursor *model.MonitorCursor) ([]*model.Monitor, *string, error)
-	Delete(ctx context.Context, id uuid.UUID) error
-	ListChecks(ctx context.Context, monitorID uuid.UUID, limit int) ([]*model.CheckResult, error)
-	GetMonitorStats(ctx context.Context, monitorID uuid.UUID, hours int) (*model.MonitorStats, error)
+	Create(ctx context.Context, clientID uuid.UUID, m *model.Monitor) (*model.Monitor, error)
+	GetByID(ctx context.Context, clientID, id uuid.UUID) (*model.Monitor, error)
+	List(ctx context.Context, clientID uuid.UUID, limit int, cursor *model.MonitorCursor) ([]*model.Monitor, *string, error)
+	Delete(ctx context.Context, clientID, id uuid.UUID) error
+	ListChecks(ctx context.Context, clientID, monitorID uuid.UUID, limit int) ([]*model.CheckResult, error)
+	GetMonitorStats(ctx context.Context, clientID, monitorID uuid.UUID, hours int) (*model.MonitorStats, error)
 }
 
 // CreateMonitorRequest represents the incoming JSON payload for registering a new monitor.
@@ -67,58 +64,20 @@ func RegisterMonitorRoutes(mux *http.ServeMux, repo MonitorRepository, logger *s
 	mux.HandleFunc("GET /api/v1/monitors/{id}/stats", GetMonitorStatsHandler(repo, logger))
 }
 
-// CreateMonitorHandler handles POST /api/v1/monitors to register a new monitor.
+// CreateMonitorHandler handles POST /api/v1/monitors to register a new monitor owned by the authenticated client.
 func CreateMonitorHandler(repo MonitorRepository, logger *slog.Logger) http.HandlerFunc {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Validate Content-Type
-		ct := r.Header.Get("Content-Type")
-		if ct == "" {
-			writeError(w, http.StatusBadRequest, "Content-Type must be application/json")
+		clientID, ok := requireAuthenticatedClientID(w, r)
+		if !ok {
 			return
 		}
-		mediaType, _, err := mime.ParseMediaType(ct)
-		if err != nil || mediaType != "application/json" {
-			writeError(w, http.StatusBadRequest, "Content-Type must be application/json")
-			return
-		}
-
-		// Enforce bounded request body size
-		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
 
 		var req CreateMonitorRequest
-		dec := json.NewDecoder(r.Body)
-		if err := dec.Decode(&req); err != nil {
-			var maxBytesErr *http.MaxBytesError
-			if errors.As(err, &maxBytesErr) {
-				writeError(w, http.StatusBadRequest, "request body exceeds maximum allowed size")
-				return
-			}
-			if errors.Is(err, io.EOF) {
-				writeError(w, http.StatusBadRequest, "request body cannot be empty")
-				return
-			}
-			writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON payload: %v", err))
-			return
-		}
-
-		// Verify that the request body contains only one complete JSON value followed by optional whitespace.
-		var trailing any
-		if err := dec.Decode(&trailing); err != nil {
-			if !errors.Is(err, io.EOF) {
-				var maxBytesErr *http.MaxBytesError
-				if errors.As(err, &maxBytesErr) {
-					writeError(w, http.StatusBadRequest, "request body exceeds maximum allowed size")
-					return
-				}
-				writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON payload: %v", err))
-				return
-			}
-		} else {
-			writeError(w, http.StatusBadRequest, "request body must contain only a single JSON object")
+		if !decodeSingleJSON(w, r, &req) {
 			return
 		}
 
@@ -181,6 +140,7 @@ func CreateMonitorHandler(repo MonitorRepository, logger *slog.Logger) http.Hand
 		now := time.Now().UTC()
 		m := &model.Monitor{
 			ID:                  uuid.New(),
+			ClientID:            clientID,
 			Name:                name,
 			URL:                 rawURL,
 			IntervalSeconds:     interval,
@@ -194,7 +154,7 @@ func CreateMonitorHandler(repo MonitorRepository, logger *slog.Logger) http.Hand
 			UpdatedAt:           now,
 		}
 
-		created, err := repo.Create(r.Context(), m)
+		created, err := repo.Create(r.Context(), clientID, m)
 		if err != nil {
 			logger.Error("failed to create monitor", slog.String("error", err.Error()))
 			writeError(w, http.StatusInternalServerError, "failed to create monitor")
@@ -205,13 +165,18 @@ func CreateMonitorHandler(repo MonitorRepository, logger *slog.Logger) http.Hand
 	}
 }
 
-// ListMonitorsHandler handles GET /api/v1/monitors to list monitors ordered by created_at DESC, id DESC with keyset pagination.
+// ListMonitorsHandler handles GET /api/v1/monitors to list monitors owned by the authenticated client.
 func ListMonitorsHandler(repo MonitorRepository, logger *slog.Logger) http.HandlerFunc {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
+		clientID, ok := requireAuthenticatedClientID(w, r)
+		if !ok {
+			return
+		}
+
 		limit, err := parseBoundedIntQueryParam(
 			r,
 			"limit",
@@ -240,7 +205,7 @@ func ListMonitorsHandler(repo MonitorRepository, logger *slog.Logger) http.Handl
 			cursor = decoded
 		}
 
-		monitors, nextCursor, err := repo.List(r.Context(), limit, cursor)
+		monitors, nextCursor, err := repo.List(r.Context(), clientID, limit, cursor)
 		if err != nil {
 			logger.Error("failed to list monitors", slog.String("error", err.Error()))
 			writeError(w, http.StatusInternalServerError, "failed to list monitors")
@@ -258,21 +223,24 @@ func ListMonitorsHandler(repo MonitorRepository, logger *slog.Logger) http.Handl
 	}
 }
 
-// GetMonitorHandler handles GET /api/v1/monitors/{id} to retrieve a single monitor by UUID.
+// GetMonitorHandler handles GET /api/v1/monitors/{id} to retrieve a single monitor owned by the authenticated client.
 func GetMonitorHandler(repo MonitorRepository, logger *slog.Logger) http.HandlerFunc {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		idStr := r.PathValue("id")
-		id, err := uuid.Parse(idStr)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid monitor id: must be a valid UUID")
+		clientID, ok := requireAuthenticatedClientID(w, r)
+		if !ok {
 			return
 		}
 
-		m, err := repo.GetByID(r.Context(), id)
+		id, ok := parseMonitorID(w, r)
+		if !ok {
+			return
+		}
+
+		m, err := repo.GetByID(r.Context(), clientID, id)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "monitor not found")
@@ -287,21 +255,24 @@ func GetMonitorHandler(repo MonitorRepository, logger *slog.Logger) http.Handler
 	}
 }
 
-// DeleteMonitorHandler handles DELETE /api/v1/monitors/{id} to remove a monitor and cascade delete checks.
+// DeleteMonitorHandler handles DELETE /api/v1/monitors/{id} to remove a monitor owned by the authenticated client.
 func DeleteMonitorHandler(repo MonitorRepository, logger *slog.Logger) http.HandlerFunc {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
-		idStr := r.PathValue("id")
-		id, err := uuid.Parse(idStr)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid monitor id: must be a valid UUID")
+		clientID, ok := requireAuthenticatedClientID(w, r)
+		if !ok {
 			return
 		}
 
-		err = repo.Delete(r.Context(), id)
+		id, ok := parseMonitorID(w, r)
+		if !ok {
+			return
+		}
+
+		err := repo.Delete(r.Context(), clientID, id)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "monitor not found")
@@ -350,6 +321,11 @@ func ListMonitorChecksHandler(repo MonitorRepository, logger *slog.Logger) http.
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
+		clientID, ok := requireAuthenticatedClientID(w, r)
+		if !ok {
+			return
+		}
+
 		id, ok := parseMonitorID(w, r)
 		if !ok {
 			return
@@ -367,7 +343,7 @@ func ListMonitorChecksHandler(repo MonitorRepository, logger *slog.Logger) http.
 			return
 		}
 
-		checks, err := repo.ListChecks(r.Context(), id, limit)
+		checks, err := repo.ListChecks(r.Context(), clientID, id, limit)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "monitor not found")
@@ -397,6 +373,11 @@ func GetMonitorStatsHandler(repo MonitorRepository, logger *slog.Logger) http.Ha
 	}
 
 	return func(w http.ResponseWriter, r *http.Request) {
+		clientID, ok := requireAuthenticatedClientID(w, r)
+		if !ok {
+			return
+		}
+
 		id, ok := parseMonitorID(w, r)
 		if !ok {
 			return
@@ -414,7 +395,7 @@ func GetMonitorStatsHandler(repo MonitorRepository, logger *slog.Logger) http.Ha
 			return
 		}
 
-		stats, err := repo.GetMonitorStats(r.Context(), id, hours)
+		stats, err := repo.GetMonitorStats(r.Context(), clientID, id, hours)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				writeError(w, http.StatusNotFound, "monitor not found")

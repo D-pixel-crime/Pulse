@@ -266,38 +266,42 @@ func (s *Store) recordCheckResultTx(
 	}, nil
 }
 
-// ListChecks retrieves recent check results for a monitor ordered newest first (checked_at DESC).
-// Returns ErrNotFound if the monitor does not exist.
-func (s *Store) ListChecks(ctx context.Context, monitorID uuid.UUID, limit int) ([]*model.CheckResult, error) {
+// ListChecks retrieves recent check results for a monitor owned by clientID ordered newest first (checked_at DESC).
+// Returns ErrNotFound if the monitor does not exist or belongs to another client.
+func (s *Store) ListChecks(ctx context.Context, clientID, monitorID uuid.UUID, limit int) ([]*model.CheckResult, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("store pool must not be nil")
 	}
-	return s.listChecksWithQuerier(ctx, s.pool, monitorID, limit)
+	return s.listChecksWithQuerier(ctx, s.pool, clientID, monitorID, limit)
 }
 
-func (s *Store) listChecksWithQuerier(ctx context.Context, q checkQuerier, monitorID uuid.UUID, limit int) ([]*model.CheckResult, error) {
+func (s *Store) listChecksWithQuerier(ctx context.Context, q checkQuerier, clientID, monitorID uuid.UUID, limit int) ([]*model.CheckResult, error) {
+	if clientID == uuid.Nil {
+		return nil, errors.New("client_id must not be nil")
+	}
 	if limit < model.MinCheckHistoryLimit || limit > model.MaxCheckHistoryLimit {
 		return nil, fmt.Errorf("limit must be between %d and %d", model.MinCheckHistoryLimit, model.MaxCheckHistoryLimit)
 	}
 
-	const checkMonitorExistsSQL = `SELECT 1 FROM monitors WHERE id = $1`
+	const checkMonitorExistsSQL = `SELECT 1 FROM monitors WHERE id = $1 AND client_id = $2`
 	var exists int
-	if err := q.QueryRow(ctx, checkMonitorExistsSQL, monitorID).Scan(&exists); err != nil {
+	if err := q.QueryRow(ctx, checkMonitorExistsSQL, monitorID, clientID).Scan(&exists); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
-		return nil, fmt.Errorf("failed to verify monitor existence: %w", err)
+		return nil, fmt.Errorf("failed to verify monitor ownership: %w", err)
 	}
 
 	const listChecksSQL = `
-		SELECT id, monitor_id, checked_at, success, http_status, latency_ms, error_message
-		FROM check_results
-		WHERE monitor_id = $1
-		ORDER BY checked_at DESC, id DESC
-		LIMIT $2
+		SELECT cr.id, cr.monitor_id, cr.checked_at, cr.success, cr.http_status, cr.latency_ms, cr.error_message
+		FROM check_results cr
+		INNER JOIN monitors m ON m.id = cr.monitor_id
+		WHERE cr.monitor_id = $1 AND m.client_id = $2
+		ORDER BY cr.checked_at DESC, cr.id DESC
+		LIMIT $3
 	`
 
-	rows, err := q.Query(ctx, listChecksSQL, monitorID, limit)
+	rows, err := q.Query(ctx, listChecksSQL, monitorID, clientID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query check results: %w", err)
 	}
@@ -327,19 +331,22 @@ func (s *Store) listChecksWithQuerier(ctx context.Context, q checkQuerier, monit
 	return checks, nil
 }
 
-// GetMonitorStats computes uptime availability and average latency for a monitor
+// GetMonitorStats computes uptime availability and average latency for a monitor owned by clientID
 // over a sliding window of hours (1 to 720).
-// Returns ErrNotFound if the monitor does not exist.
+// Returns ErrNotFound if the monitor does not exist or belongs to another client.
 // When total_checks is 0, both Availability and AverageLatencyMs are nil.
 // When successful_checks is 0, AverageLatencyMs is nil.
-func (s *Store) GetMonitorStats(ctx context.Context, monitorID uuid.UUID, hours int) (*model.MonitorStats, error) {
+func (s *Store) GetMonitorStats(ctx context.Context, clientID, monitorID uuid.UUID, hours int) (*model.MonitorStats, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("store pool must not be nil")
 	}
-	return s.getMonitorStatsWithQuerier(ctx, s.pool, monitorID, hours)
+	return s.getMonitorStatsWithQuerier(ctx, s.pool, clientID, monitorID, hours)
 }
 
-func (s *Store) getMonitorStatsWithQuerier(ctx context.Context, q checkQuerier, monitorID uuid.UUID, hours int) (*model.MonitorStats, error) {
+func (s *Store) getMonitorStatsWithQuerier(ctx context.Context, q checkQuerier, clientID, monitorID uuid.UUID, hours int) (*model.MonitorStats, error) {
+	if clientID == uuid.Nil {
+		return nil, errors.New("client_id must not be nil")
+	}
 	if hours < model.MinStatsWindowHours || hours > model.MaxStatsWindowHours {
 		return nil, fmt.Errorf("hours must be between %d and %d", model.MinStatsWindowHours, model.MaxStatsWindowHours)
 	}
@@ -354,15 +361,15 @@ func (s *Store) getMonitorStatsWithQuerier(ctx context.Context, q checkQuerier, 
 		FROM monitors m
 		LEFT JOIN check_results cr
 			ON cr.monitor_id = m.id
-			AND cr.checked_at >= NOW() - make_interval(hours => $2::integer)
-		WHERE m.id = $1
+			AND cr.checked_at >= NOW() - make_interval(hours => $3::integer)
+		WHERE m.id = $1 AND m.client_id = $2
 		GROUP BY m.id
 	`
 
 	stats := &model.MonitorStats{
 		WindowHours: hours,
 	}
-	err := q.QueryRow(ctx, statsSQL, monitorID, hours).Scan(
+	err := q.QueryRow(ctx, statsSQL, monitorID, clientID, hours).Scan(
 		&stats.MonitorID,
 		&stats.TotalChecks,
 		&stats.SuccessfulChecks,

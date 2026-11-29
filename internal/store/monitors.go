@@ -23,8 +23,6 @@ const (
 	// DefaultClaimSafetyMarginSeconds is the fixed safety margin added to monitor timeout_seconds
 	// when computing claim_expires_at so a crashed instance does not hold work indefinitely.
 	DefaultClaimSafetyMarginSeconds = 30
-	// DefaultClaimSafetyMargin is the duration equivalent of DefaultClaimSafetyMarginSeconds.
-	DefaultClaimSafetyMargin = DefaultClaimSafetyMarginSeconds * time.Second
 )
 
 type checkExecer interface {
@@ -40,7 +38,7 @@ func scanMonitor(row rowScanner) (*model.Monitor, error) {
 	var currentStatus string
 
 	if err := row.Scan(
-		&m.ID, &m.Name, &m.URL, &m.IntervalSeconds, &m.TimeoutSeconds,
+		&m.ID, &m.ClientID, &m.Name, &m.URL, &m.IntervalSeconds, &m.TimeoutSeconds,
 		&currentStatus, &m.ConsecutiveFailures,
 		&m.LastCheckedAt, &m.LastSuccessAt, &m.NextCheckAt,
 		&m.CreatedAt, &m.UpdatedAt,
@@ -74,18 +72,21 @@ func scanClaimedMonitor(row rowScanner) (model.ClaimedMonitor, error) {
 	}, nil
 }
 
-// Create inserts a new monitor into PostgreSQL using parameterized SQL.
+// Create inserts a new monitor owned by clientID into PostgreSQL using parameterized SQL.
 // It sets creation invariants: current_status is UNKNOWN, consecutive_failures is 0,
 // last_checked_at and last_success_at are null, and PostgreSQL statement_timestamp()
 // generates identical created_at, updated_at, and next_check_at (due immediately).
-func (s *Store) Create(ctx context.Context, m *model.Monitor) (*model.Monitor, error) {
+func (s *Store) Create(ctx context.Context, clientID uuid.UUID, m *model.Monitor) (*model.Monitor, error) {
 	if s == nil || s.pool == nil {
 		return nil, errors.New("store pool must not be nil")
 	}
-	return s.createWithQuerier(ctx, s.pool, m)
+	return s.createWithQuerier(ctx, s.pool, clientID, m)
 }
 
-func (s *Store) createWithQuerier(ctx context.Context, q checkQuerier, m *model.Monitor) (*model.Monitor, error) {
+func (s *Store) createWithQuerier(ctx context.Context, q checkQuerier, clientID uuid.UUID, m *model.Monitor) (*model.Monitor, error) {
+	if clientID == uuid.Nil {
+		return nil, errors.New("client_id must not be nil")
+	}
 	if m == nil {
 		return nil, errors.New("monitor cannot be nil")
 	}
@@ -93,6 +94,7 @@ func (s *Store) createWithQuerier(ctx context.Context, q checkQuerier, m *model.
 	if m.ID == uuid.Nil {
 		m.ID = uuid.New()
 	}
+	m.ClientID = clientID
 	if m.IntervalSeconds == 0 {
 		m.IntervalSeconds = model.DefaultIntervalSeconds
 	}
@@ -113,25 +115,25 @@ func (s *Store) createWithQuerier(ctx context.Context, q checkQuerier, m *model.
 			SELECT statement_timestamp() AS current_time
 		)
 		INSERT INTO monitors (
-			id, name, url, interval_seconds, timeout_seconds,
+			id, client_id, name, url, interval_seconds, timeout_seconds,
 			current_status, consecutive_failures,
 			last_checked_at, last_success_at, next_check_at,
 			created_at, updated_at
 		)
 		SELECT
-			$1, $2, $3, $4, $5,
-			$6, $7,
-			$8, $9, db_clock.current_time,
+			$1, $2, $3, $4, $5, $6,
+			$7, $8,
+			$9, $10, db_clock.current_time,
 			db_clock.current_time, db_clock.current_time
 		FROM db_clock
-		RETURNING id, name, url, interval_seconds, timeout_seconds,
+		RETURNING id, client_id, name, url, interval_seconds, timeout_seconds,
 		          current_status, consecutive_failures,
 		          last_checked_at, last_success_at, next_check_at,
 		          created_at, updated_at
 	`
 
 	created, err := scanMonitor(q.QueryRow(ctx, query,
-		m.ID, m.Name, m.URL, m.IntervalSeconds, m.TimeoutSeconds,
+		m.ID, clientID, m.Name, m.URL, m.IntervalSeconds, m.TimeoutSeconds,
 		string(m.CurrentStatus), m.ConsecutiveFailures,
 		m.LastCheckedAt, m.LastSuccessAt,
 	))
@@ -142,19 +144,26 @@ func (s *Store) createWithQuerier(ctx context.Context, q checkQuerier, m *model.
 	return created, nil
 }
 
-// GetByID retrieves a single monitor by UUID using parameterized SQL.
+// GetByID retrieves a single monitor by UUID scoped to clientID using parameterized SQL.
 // Maps pgx.ErrNoRows to ErrNotFound at the store boundary.
-func (s *Store) GetByID(ctx context.Context, id uuid.UUID) (*model.Monitor, error) {
-	query := `
-		SELECT id, name, url, interval_seconds, timeout_seconds,
+func (s *Store) GetByID(ctx context.Context, clientID, id uuid.UUID) (*model.Monitor, error) {
+	if s == nil || s.pool == nil {
+		return nil, errors.New("store pool must not be nil")
+	}
+	if clientID == uuid.Nil {
+		return nil, errors.New("client_id must not be nil")
+	}
+
+	const query = `
+		SELECT id, client_id, name, url, interval_seconds, timeout_seconds,
 		       current_status, consecutive_failures,
 		       last_checked_at, last_success_at, next_check_at,
 		       created_at, updated_at
 		FROM monitors
-		WHERE id = $1
+		WHERE id = $1 AND client_id = $2
 	`
 
-	m, err := scanMonitor(s.pool.QueryRow(ctx, query, id))
+	m, err := scanMonitor(s.pool.QueryRow(ctx, query, id, clientID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
@@ -165,19 +174,22 @@ func (s *Store) GetByID(ctx context.Context, id uuid.UUID) (*model.Monitor, erro
 	return m, nil
 }
 
-// List retrieves a bounded page of monitors ordered by created_at DESC, id DESC
+// List retrieves a bounded page of monitors owned by clientID ordered by created_at DESC, id DESC
 // using parameterized keyset pagination. When cursor is non-nil, only monitors created
 // before the cursor (or with a smaller UUID tie-breaker for identical created_at timestamps)
 // are returned. It queries limit + 1 items to determine if a subsequent page exists.
 // Returns the page of monitors and a next_cursor string if further rows exist.
-func (s *Store) List(ctx context.Context, limit int, cursor *model.MonitorCursor) ([]*model.Monitor, *string, error) {
+func (s *Store) List(ctx context.Context, clientID uuid.UUID, limit int, cursor *model.MonitorCursor) ([]*model.Monitor, *string, error) {
 	if s == nil || s.pool == nil {
 		return nil, nil, errors.New("store pool must not be nil")
 	}
-	return s.listWithQuerier(ctx, s.pool, limit, cursor)
+	return s.listWithQuerier(ctx, s.pool, clientID, limit, cursor)
 }
 
-func (s *Store) listWithQuerier(ctx context.Context, q checkQuerier, limit int, cursor *model.MonitorCursor) ([]*model.Monitor, *string, error) {
+func (s *Store) listWithQuerier(ctx context.Context, q checkQuerier, clientID uuid.UUID, limit int, cursor *model.MonitorCursor) ([]*model.Monitor, *string, error) {
+	if clientID == uuid.Nil {
+		return nil, nil, errors.New("client_id must not be nil")
+	}
 	if limit < 0 {
 		return nil, nil, fmt.Errorf("limit must not be negative, got %d", limit)
 	}
@@ -196,27 +208,29 @@ func (s *Store) listWithQuerier(ctx context.Context, q checkQuerier, limit int, 
 
 	if cursor == nil {
 		const listMonitorsSQL = `
-			SELECT id, name, url, interval_seconds, timeout_seconds,
+			SELECT id, client_id, name, url, interval_seconds, timeout_seconds,
 			       current_status, consecutive_failures,
 			       last_checked_at, last_success_at, next_check_at,
 			       created_at, updated_at
 			FROM monitors
+			WHERE client_id = $1
 			ORDER BY created_at DESC, id DESC
-			LIMIT $1
+			LIMIT $2
 		`
-		rows, err = q.Query(ctx, listMonitorsSQL, fetchLimit)
+		rows, err = q.Query(ctx, listMonitorsSQL, clientID, fetchLimit)
 	} else {
 		const listMonitorsWithCursorSQL = `
-			SELECT id, name, url, interval_seconds, timeout_seconds,
+			SELECT id, client_id, name, url, interval_seconds, timeout_seconds,
 			       current_status, consecutive_failures,
 			       last_checked_at, last_success_at, next_check_at,
 			       created_at, updated_at
 			FROM monitors
-			WHERE (created_at < $1) OR (created_at = $1 AND id < $2)
+			WHERE client_id = $1
+			  AND ((created_at < $2) OR (created_at = $2 AND id < $3))
 			ORDER BY created_at DESC, id DESC
-			LIMIT $3
+			LIMIT $4
 		`
-		rows, err = q.Query(ctx, listMonitorsWithCursorSQL, cursor.CreatedAt.UTC(), cursor.ID, fetchLimit)
+		rows, err = q.Query(ctx, listMonitorsWithCursorSQL, clientID, cursor.CreatedAt.UTC(), cursor.ID, fetchLimit)
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to query monitors: %w", err)
@@ -364,13 +378,20 @@ func (s *Store) releaseClaimWithExecer(ctx context.Context, ex checkExecer, moni
 	return tag.RowsAffected() > 0, nil
 }
 
-// Delete removes a monitor by UUID.
-// If the monitor was not found, it returns ErrNotFound at the store boundary.
+// Delete removes a monitor by UUID only when owned by clientID.
+// If the monitor was not found or belongs to another client, it returns ErrNotFound at the store boundary.
 // Associated check_results are automatically removed by foreign key ON DELETE CASCADE.
-func (s *Store) Delete(ctx context.Context, id uuid.UUID) error {
-	query := `DELETE FROM monitors WHERE id = $1`
+func (s *Store) Delete(ctx context.Context, clientID, id uuid.UUID) error {
+	if s == nil || s.pool == nil {
+		return errors.New("store pool must not be nil")
+	}
+	if clientID == uuid.Nil {
+		return errors.New("client_id must not be nil")
+	}
 
-	tag, err := s.pool.Exec(ctx, query, id)
+	const query = `DELETE FROM monitors WHERE id = $1 AND client_id = $2`
+
+	tag, err := s.pool.Exec(ctx, query, id, clientID)
 	if err != nil {
 		return fmt.Errorf("failed to delete monitor: %w", err)
 	}
