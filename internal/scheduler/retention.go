@@ -25,15 +25,12 @@ type RetentionStore interface {
 
 // RetentionLoop manages periodic background deletion of expired check results.
 type RetentionLoop struct {
-	store     RetentionStore
-	interval  time.Duration
-	period    time.Duration
-	batchSize int
-	logger    *slog.Logger
+	store  RetentionStore
+	logger *slog.Logger
 }
 
-// NewRetentionLoop creates a RetentionLoop with fixed 90-day retention, 24-hour interval,
-// and 1,000-row batch size defaults.
+// NewRetentionLoop creates a RetentionLoop using the fixed 90-day retention, 24-hour interval,
+// and 1,000-row batch size constants.
 func NewRetentionLoop(retStore RetentionStore, logger *slog.Logger) (*RetentionLoop, error) {
 	if retStore == nil {
 		return nil, errors.New("retention store must not be nil")
@@ -43,11 +40,8 @@ func NewRetentionLoop(retStore RetentionStore, logger *slog.Logger) (*RetentionL
 	}
 
 	return &RetentionLoop{
-		store:     retStore,
-		interval:  DefaultRetentionInterval,
-		period:    DefaultRetentionPeriod,
-		batchSize: DefaultRetentionBatchSize,
-		logger:    logger,
+		store:  retStore,
+		logger: logger,
 	}, nil
 }
 
@@ -55,9 +49,9 @@ func NewRetentionLoop(retStore RetentionStore, logger *slog.Logger) (*RetentionL
 // every tick (approx. every 24 hours), until ctx is canceled.
 func (r *RetentionLoop) Run(ctx context.Context) error {
 	r.logger.Info("retention loop started",
-		slog.Duration("interval", r.interval),
-		slog.Duration("retention_period", r.period),
-		slog.Int("batch_size", r.batchSize),
+		slog.Duration("interval", DefaultRetentionInterval),
+		slog.Duration("retention_period", DefaultRetentionPeriod),
+		slog.Int("batch_size", DefaultRetentionBatchSize),
 	)
 
 	// Run cleanup once at startup immediately
@@ -68,7 +62,7 @@ func (r *RetentionLoop) Run(ctx context.Context) error {
 		r.logger.Warn("startup retention cleanup pass encountered error", slog.String("error", err.Error()))
 	}
 
-	ticker := time.NewTicker(r.interval)
+	ticker := time.NewTicker(DefaultRetentionInterval)
 	defer ticker.Stop()
 
 	for {
@@ -85,14 +79,14 @@ func (r *RetentionLoop) Run(ctx context.Context) error {
 }
 
 // RunPass executes a single retention pass, deleting expired check results in bounded batches
-// of at most batchSize until fewer than batchSize rows are returned.
+// of at most DefaultRetentionBatchSize until fewer rows are returned.
 // It stops immediately if ctx is canceled and returns the total number of deleted rows.
 func (r *RetentionLoop) RunPass(ctx context.Context) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 
-	cutoff := time.Now().UTC().Add(-r.period)
+	cutoff := time.Now().UTC().Add(-DefaultRetentionPeriod)
 	var totalDeleted int64
 
 	for {
@@ -100,13 +94,13 @@ func (r *RetentionLoop) RunPass(ctx context.Context) (int64, error) {
 			return totalDeleted, err
 		}
 
-		deleted, err := r.store.DeleteExpiredCheckResults(ctx, cutoff, r.batchSize)
+		deleted, err := r.store.DeleteExpiredCheckResults(ctx, cutoff, DefaultRetentionBatchSize)
 		if err != nil {
 			return totalDeleted, err
 		}
 
 		totalDeleted += deleted
-		if deleted < int64(r.batchSize) {
+		if deleted < int64(DefaultRetentionBatchSize) {
 			break
 		}
 	}

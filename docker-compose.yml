@@ -1,18 +1,32 @@
 services:
-  app:
+  api:
     build:
       context: .
       dockerfile: Dockerfile
+    image: pulse:local
+    command: ["/app/pulse-api"]
     environment:
-      # App listens on 0.0.0.0:8080 inside the container; host port is published only on 127.0.0.1
+      # API listens on 0.0.0.0:8080 inside the container; host port is published only on 127.0.0.1
       APP_ADDR: 0.0.0.0:8080
-      # Required secrets read from the user's .env file
+      # Required database URL and admin key read from the user's .env file (validated by pulse-api)
       DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set in .env}
-      PULSE_ADMIN_KEY: ${PULSE_ADMIN_KEY:?PULSE_ADMIN_KEY must be set in .env}
-      # Tunable application configuration with safe defaults
+      PULSE_ADMIN_KEY: ${PULSE_ADMIN_KEY:-}
+      # Tunable per-instance connection cap
       DB_MAX_CONNS: ${DB_MAX_CONNS:-5}
-      WORKER_COUNT: ${WORKER_COUNT:-5}
-      SCHEDULER_POLL_INTERVAL: ${SCHEDULER_POLL_INTERVAL:-1s}
     ports:
       # Bind exclusively to localhost for local demonstration
       - "127.0.0.1:8080:8080"
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pulse:local
+    command: ["/app/pulse-worker"]
+    environment:
+      # Required database URL shared with the API service
+      DATABASE_URL: ${DATABASE_URL:?DATABASE_URL must be set in .env}
+      # Tunable worker and connection pool configuration with safe defaults
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-5}
+      WORKER_COUNT: ${WORKER_COUNT:-5}
+      SCHEDULER_POLL_INTERVAL: ${SCHEDULER_POLL_INTERVAL:-1s}

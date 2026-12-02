@@ -27,20 +27,9 @@ type DB struct {
 	pool *pgxpool.Pool
 }
 
-// Option provides functional configuration for pgxpool.Config.
-type Option func(*pgxpool.Config)
-
-// WithMaxConns configures the maximum concurrent connections allocated for the pool.
-func WithMaxConns(maxConns int32) Option {
-	return func(cfg *pgxpool.Config) {
-		if maxConns > 0 {
-			cfg.MaxConns = maxConns
-		}
-	}
-}
-
-// NewPoolConfig parses the given database URL and applies sensible connection pool defaults.
-func NewPoolConfig(databaseURL string, opts ...Option) (*pgxpool.Config, error) {
+// Connect parses configuration, initializes a pgxpool.Pool with sensible limits,
+// pings the database to verify connectivity, and returns a managed DB instance.
+func Connect(ctx context.Context, databaseURL string, maxConns int32) (*DB, error) {
 	if databaseURL == "" {
 		return nil, fmt.Errorf("database URL must not be empty")
 	}
@@ -52,24 +41,12 @@ func NewPoolConfig(databaseURL string, opts ...Option) (*pgxpool.Config, error) 
 
 	cfg.MinConns = DefaultMinConns
 	cfg.MaxConns = DefaultMaxConns
+	if maxConns > 0 {
+		cfg.MaxConns = maxConns
+	}
 	cfg.MaxConnLifetime = DefaultMaxConnLifetime
 	cfg.MaxConnIdleTime = DefaultMaxConnIdleTime
 	cfg.HealthCheckPeriod = DefaultHealthCheckPeriod
-
-	for _, opt := range opts {
-		opt(cfg)
-	}
-
-	return cfg, nil
-}
-
-// Connect parses configuration, initializes a pgxpool.Pool with sensible limits,
-// pings the database to verify connectivity, and returns a managed DB instance.
-func Connect(ctx context.Context, databaseURL string, opts ...Option) (*DB, error) {
-	cfg, err := NewPoolConfig(databaseURL, opts...)
-	if err != nil {
-		return nil, err
-	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

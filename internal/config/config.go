@@ -14,7 +14,6 @@ import (
 
 const (
 	DefaultAppAddr               = "127.0.0.1:8080"
-	DefaultDatabaseURL           = ""
 	DefaultWorkerCount           = 5
 	DefaultSchedulerPollInterval = 1 * time.Second
 	DefaultDBMaxConns            = 5
@@ -29,36 +28,56 @@ const (
 	MinAdminKeyLength = 32
 )
 
-// Config holds runtime configuration for the Pulse application.
-type Config struct {
-	AppAddr               string        `json:"app_addr"`
+// APIConfig holds runtime configuration for the Pulse API service.
+type APIConfig struct {
+	AppAddr     string `json:"app_addr"`
+	DatabaseURL string `json:"database_url"`
+	AdminKey    string `json:"-"`
+	DBMaxConns  int    `json:"db_max_conns"`
+}
+
+// WorkerConfig holds runtime configuration for the Pulse worker service.
+type WorkerConfig struct {
 	DatabaseURL           string        `json:"database_url"`
-	AdminKey              string        `json:"-"`
 	WorkerCount           int           `json:"worker_count"`
 	SchedulerPollInterval time.Duration `json:"scheduler_poll_interval"`
 	DBMaxConns            int           `json:"db_max_conns"`
 }
 
-// NewDefault returns a Config initialized with standard specification defaults.
-func NewDefault() *Config {
-	return &Config{
-		AppAddr:               DefaultAppAddr,
-		DatabaseURL:           DefaultDatabaseURL,
-		WorkerCount:           DefaultWorkerCount,
-		SchedulerPollInterval: DefaultSchedulerPollInterval,
-		DBMaxConns:            DefaultDBMaxConns,
+// LoadAPIConfig loads API service configuration from environment variables and validates it.
+func LoadAPIConfig() (*APIConfig, error) {
+	cfg := &APIConfig{
+		AppAddr:    DefaultAppAddr,
+		DBMaxConns: DefaultDBMaxConns,
 	}
-}
-
-// Load loads configuration from environment variables, falling back to standard defaults.
-func Load() (*Config, error) {
-	cfg := NewDefault()
 
 	if val, ok := os.LookupEnv("APP_ADDR"); ok {
 		cfg.AppAddr = strings.TrimSpace(val)
 	}
-	if val, ok := os.LookupEnv("DATABASE_URL"); ok {
-		cfg.DatabaseURL = strings.TrimSpace(val)
+	if err := loadDatabaseEnv(&cfg.DatabaseURL, &cfg.DBMaxConns); err != nil {
+		return nil, err
+	}
+	if val, ok := os.LookupEnv("PULSE_ADMIN_KEY"); ok {
+		cfg.AdminKey = strings.TrimSpace(val)
+	}
+
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("configuration validation failed: %w", err)
+	}
+
+	return cfg, nil
+}
+
+// LoadWorkerConfig loads worker service configuration from environment variables and validates it.
+func LoadWorkerConfig() (*WorkerConfig, error) {
+	cfg := &WorkerConfig{
+		WorkerCount:           DefaultWorkerCount,
+		SchedulerPollInterval: DefaultSchedulerPollInterval,
+		DBMaxConns:            DefaultDBMaxConns,
+	}
+
+	if err := loadDatabaseEnv(&cfg.DatabaseURL, &cfg.DBMaxConns); err != nil {
+		return nil, err
 	}
 	if val, ok := os.LookupEnv("WORKER_COUNT"); ok {
 		n, err := strconv.Atoi(strings.TrimSpace(val))
@@ -74,16 +93,6 @@ func Load() (*Config, error) {
 		}
 		cfg.SchedulerPollInterval = d
 	}
-	if val, ok := os.LookupEnv("DB_MAX_CONNS"); ok {
-		n, err := strconv.Atoi(strings.TrimSpace(val))
-		if err != nil {
-			return nil, fmt.Errorf("invalid DB_MAX_CONNS: %w", err)
-		}
-		cfg.DBMaxConns = n
-	}
-	if val, ok := os.LookupEnv("PULSE_ADMIN_KEY"); ok {
-		cfg.AdminKey = strings.TrimSpace(val)
-	}
 
 	if err := cfg.Validate(); err != nil {
 		return nil, fmt.Errorf("configuration validation failed: %w", err)
@@ -92,8 +101,8 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
-// Validate checks all configuration values against sensible bounds and invariants.
-func (c *Config) Validate() error {
+// Validate checks all API configuration values against sensible bounds and invariants.
+func (c *APIConfig) Validate() error {
 	if c.AppAddr == "" {
 		return errors.New("APP_ADDR must not be empty")
 	}
@@ -109,30 +118,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("APP_ADDR port must be between 1 and 65535, got %q", portStr)
 	}
 
-	if c.DatabaseURL == "" {
-		return errors.New("DATABASE_URL must not be empty")
-	}
-	u, err := url.Parse(c.DatabaseURL)
-	if err != nil {
-		return fmt.Errorf("invalid DATABASE_URL: %w", err)
-	}
-	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
-		return fmt.Errorf("DATABASE_URL scheme must be postgres or postgresql, got %q", u.Scheme)
-	}
-	if u.Host == "" {
-		return errors.New("DATABASE_URL must include a host")
-	}
-
-	if c.WorkerCount < MinWorkerCount || c.WorkerCount > MaxWorkerCount {
-		return fmt.Errorf("WORKER_COUNT must be between %d and %d, got %d", MinWorkerCount, MaxWorkerCount, c.WorkerCount)
-	}
-
-	if c.SchedulerPollInterval < MinSchedulerPollInterval || c.SchedulerPollInterval > MaxSchedulerPollInterval {
-		return fmt.Errorf("SCHEDULER_POLL_INTERVAL must be between %s and %s, got %s", MinSchedulerPollInterval, MaxSchedulerPollInterval, c.SchedulerPollInterval)
-	}
-
-	if c.DBMaxConns < MinDBMaxConns || c.DBMaxConns > MaxDBMaxConns {
-		return fmt.Errorf("DB_MAX_CONNS must be between %d and %d, got %d", MinDBMaxConns, MaxDBMaxConns, c.DBMaxConns)
+	if err := validateDatabaseConfig(c.DatabaseURL, c.DBMaxConns); err != nil {
+		return err
 	}
 
 	if c.AdminKey == "" {
@@ -145,9 +132,80 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-// RedactedDatabaseURL returns the database URL with password and query string redacted for safe logging.
-func (c *Config) RedactedDatabaseURL() string {
-	u, err := url.Parse(c.DatabaseURL)
+// Validate checks all worker configuration values against sensible bounds and invariants.
+func (c *WorkerConfig) Validate() error {
+	if err := validateDatabaseConfig(c.DatabaseURL, c.DBMaxConns); err != nil {
+		return err
+	}
+
+	if c.WorkerCount < MinWorkerCount || c.WorkerCount > MaxWorkerCount {
+		return fmt.Errorf("WORKER_COUNT must be between %d and %d, got %d", MinWorkerCount, MaxWorkerCount, c.WorkerCount)
+	}
+
+	if c.SchedulerPollInterval < MinSchedulerPollInterval || c.SchedulerPollInterval > MaxSchedulerPollInterval {
+		return fmt.Errorf("SCHEDULER_POLL_INTERVAL must be between %s and %s, got %s", MinSchedulerPollInterval, MaxSchedulerPollInterval, c.SchedulerPollInterval)
+	}
+
+	return nil
+}
+
+// LogValue implements slog.LogValuer to ensure sensitive fields are sanitized when logged.
+func (c *APIConfig) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("app_addr", c.AppAddr),
+		slog.String("database_url", redactDatabaseURL(c.DatabaseURL)),
+		slog.Int("db_max_conns", c.DBMaxConns),
+	)
+}
+
+// LogValue implements slog.LogValuer to ensure sensitive fields are sanitized when logged.
+func (c *WorkerConfig) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("database_url", redactDatabaseURL(c.DatabaseURL)),
+		slog.Int("worker_count", c.WorkerCount),
+		slog.Duration("scheduler_poll_interval", c.SchedulerPollInterval),
+		slog.Int("db_max_conns", c.DBMaxConns),
+	)
+}
+
+func loadDatabaseEnv(databaseURL *string, dbMaxConns *int) error {
+	if val, ok := os.LookupEnv("DATABASE_URL"); ok {
+		*databaseURL = strings.TrimSpace(val)
+	}
+	if val, ok := os.LookupEnv("DB_MAX_CONNS"); ok {
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil {
+			return fmt.Errorf("invalid DB_MAX_CONNS: %w", err)
+		}
+		*dbMaxConns = n
+	}
+	return nil
+}
+
+func validateDatabaseConfig(databaseURL string, dbMaxConns int) error {
+	if databaseURL == "" {
+		return errors.New("DATABASE_URL must not be empty")
+	}
+	u, err := url.Parse(databaseURL)
+	if err != nil {
+		return fmt.Errorf("invalid DATABASE_URL: %w", err)
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return fmt.Errorf("DATABASE_URL scheme must be postgres or postgresql, got %q", u.Scheme)
+	}
+	if u.Host == "" {
+		return errors.New("DATABASE_URL must include a host")
+	}
+
+	if dbMaxConns < MinDBMaxConns || dbMaxConns > MaxDBMaxConns {
+		return fmt.Errorf("DB_MAX_CONNS must be between %d and %d, got %d", MinDBMaxConns, MaxDBMaxConns, dbMaxConns)
+	}
+
+	return nil
+}
+
+func redactDatabaseURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
 	if err != nil {
 		return "[unparseable database URL]"
 	}
@@ -158,15 +216,4 @@ func (c *Config) RedactedDatabaseURL() string {
 	}
 	parsedRedacted.RawQuery = ""
 	return parsedRedacted.String()
-}
-
-// LogValue implements slog.LogValuer to ensure sensitive fields are sanitized when logged.
-func (c *Config) LogValue() slog.Value {
-	return slog.GroupValue(
-		slog.String("app_addr", c.AppAddr),
-		slog.String("database_url", c.RedactedDatabaseURL()),
-		slog.Int("worker_count", c.WorkerCount),
-		slog.Duration("scheduler_poll_interval", c.SchedulerPollInterval),
-		slog.Int("db_max_conns", c.DBMaxConns),
-	)
 }

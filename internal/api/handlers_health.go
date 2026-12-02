@@ -39,23 +39,34 @@ func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, ErrorResponse{Error: message})
 }
 
+func allowProbeMethod(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return false
+	}
+	return true
+}
+
+func writeProbeResponse(w http.ResponseWriter, r *http.Request, status int, data any) {
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		return
+	}
+	writeJSON(w, status, data)
+}
+
 // HealthzHandler returns an http.HandlerFunc that responds to process liveness checks.
 // GET requests return HTTP 200 with the JSON liveness response.
 // HEAD requests return HTTP 200 with identical headers and an empty response body.
 // Other unsupported methods return HTTP 405 Method Not Allowed with Allow: GET, HEAD.
 func HealthzHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		if !allowProbeMethod(w, r) {
 			return
 		}
-		if r.Method == http.MethodHead {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		writeJSON(w, http.StatusOK, HealthResponse{Status: "ok"})
+		writeProbeResponse(w, r, http.StatusOK, HealthResponse{Status: "ok"})
 	}
 }
 
@@ -65,44 +76,18 @@ func HealthzHandler() http.HandlerFunc {
 // Other unsupported methods return HTTP 405 Method Not Allowed with Allow: GET, HEAD.
 func ReadyzHandler(checker ReadyChecker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET, HEAD")
-			writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		if !allowProbeMethod(w, r) {
 			return
 		}
 
-		if checker == nil {
-			if r.Method == http.MethodHead {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			writeJSON(w, http.StatusServiceUnavailable, ReadyResponse{
+		if checker == nil || checker.Ping(r.Context()) != nil {
+			writeProbeResponse(w, r, http.StatusServiceUnavailable, ReadyResponse{
 				Status: "unavailable",
 				Error:  "database unavailable",
 			})
 			return
 		}
 
-		if err := checker.Ping(r.Context()); err != nil {
-			if r.Method == http.MethodHead {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			writeJSON(w, http.StatusServiceUnavailable, ReadyResponse{
-				Status: "unavailable",
-				Error:  "database unavailable",
-			})
-			return
-		}
-
-		if r.Method == http.MethodHead {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-
-		writeJSON(w, http.StatusOK, ReadyResponse{Status: "ready"})
+		writeProbeResponse(w, r, http.StatusOK, ReadyResponse{Status: "ready"})
 	}
 }

@@ -37,68 +37,44 @@ type HealthChecker interface {
 // temporary leases, suppresses local duplicate dispatches with an in-memory InFlightSet,
 // and dispatches work to a fixed-size worker pool.
 type Scheduler struct {
-	store           DueMonitorStore
-	checker         HealthChecker
-	inFlight        *InFlightSet
-	pool            *WorkerPool
-	workerCount     int
-	pollInterval    time.Duration
-	batchLimit      int
-	shutdownTimeout time.Duration
-	retention       *RetentionLoop
-	logger          *slog.Logger
-}
-
-// Option configures optional Scheduler settings.
-type Option func(*Scheduler)
-
-// WithWorkerCount sets the number of worker goroutines (valid range 1–64).
-func WithWorkerCount(n int) Option {
-	return func(s *Scheduler) {
-		s.workerCount = n
-	}
-}
-
-// WithPollInterval sets the scheduler ticker interval.
-func WithPollInterval(d time.Duration) Option {
-	return func(s *Scheduler) {
-		if d > 0 {
-			s.pollInterval = d
-		}
-	}
-}
-
-// WithShutdownTimeout sets the bounded graceful-shutdown wait duration for in-progress checks.
-func WithShutdownTimeout(d time.Duration) Option {
-	return func(s *Scheduler) {
-		if d > 0 {
-			s.shutdownTimeout = d
-		}
-	}
+	store        DueMonitorStore
+	checker      HealthChecker
+	inFlight     *InFlightSet
+	pool         *WorkerPool
+	pollInterval time.Duration
+	retention    *RetentionLoop
+	logger       *slog.Logger
 }
 
 // New constructs a Scheduler wired with a bounded work queue, fixed worker pool,
 // and in-flight monitor deduplication set.
-func New(dueStore DueMonitorStore, healthChecker HealthChecker, logger *slog.Logger, opts ...Option) (*Scheduler, error) {
+func New(
+	dueStore DueMonitorStore,
+	healthChecker HealthChecker,
+	workerCount int,
+	pollInterval time.Duration,
+	logger *slog.Logger,
+) (*Scheduler, error) {
 	if dueStore == nil {
 		return nil, errors.New("scheduler store must not be nil")
 	}
 	if healthChecker == nil {
 		return nil, errors.New("scheduler health checker must not be nil")
 	}
+	if pollInterval < config.MinSchedulerPollInterval || pollInterval > config.MaxSchedulerPollInterval {
+		return nil, fmt.Errorf("scheduler poll interval must be between %s and %s, got %s",
+			config.MinSchedulerPollInterval, config.MaxSchedulerPollInterval, pollInterval)
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	s := &Scheduler{
-		store:           dueStore,
-		checker:         healthChecker,
-		inFlight:        NewInFlightSet(),
-		workerCount:     config.DefaultWorkerCount,
-		pollInterval:    config.DefaultSchedulerPollInterval,
-		batchLimit:      store.DefaultDueBatchLimit,
-		shutdownTimeout: defaultShutdownTimeout,
-		logger:          logger,
+		store:        dueStore,
+		checker:      healthChecker,
+		inFlight:     NewInFlightSet(),
+		pollInterval: pollInterval,
+		logger:       logger,
 	}
 
 	if retStore, ok := dueStore.(RetentionStore); ok && retStore != nil {
@@ -108,15 +84,7 @@ func New(dueStore DueMonitorStore, healthChecker HealthChecker, logger *slog.Log
 		}
 	}
 
-	for _, opt := range opts {
-		opt(s)
-	}
-
-	if s.batchLimit > store.MaxDueBatchLimit {
-		s.batchLimit = store.MaxDueBatchLimit
-	}
-
-	pool, err := NewWorkerPool(s.workerCount, s.handleMonitor)
+	pool, err := NewWorkerPool(workerCount, s.handleMonitor)
 	if err != nil {
 		return nil, fmt.Errorf("invalid scheduler worker pool configuration: %w", err)
 	}
@@ -127,7 +95,7 @@ func New(dueStore DueMonitorStore, healthChecker HealthChecker, logger *slog.Log
 
 // Run starts the worker pool, retention loop (if configured), and runs the single scheduler ticker loop until ctx is canceled.
 // On cancellation, it stops scheduling new checks, closes the work queue only after the
-// polling loop has exited, and waits up to the configured shutdown timeout for workers
+// polling loop has exited, and waits up to the fixed default shutdown timeout for workers
 // to finish in-progress checks and persist their results.
 func (s *Scheduler) Run(ctx context.Context) error {
 	workerCtx, workerCancel := context.WithCancel(context.Background())
@@ -148,8 +116,8 @@ func (s *Scheduler) Run(ctx context.Context) error {
 	defer ticker.Stop()
 
 	s.logger.Info("scheduler started",
-		slog.Int("worker_count", s.pool.WorkerCount()),
-		slog.Int("queue_capacity", s.pool.QueueCap()),
+		slog.Int("worker_count", s.pool.workerCount),
+		slog.Int("queue_capacity", cap(s.pool.queue)),
 		slog.Duration("poll_interval", s.pollInterval),
 	)
 
@@ -172,7 +140,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		close(done)
 	}()
 
-	timer := time.NewTimer(s.shutdownTimeout)
+	timer := time.NewTimer(defaultShutdownTimeout)
 	defer timer.Stop()
 
 	select {
@@ -180,7 +148,7 @@ func (s *Scheduler) Run(ctx context.Context) error {
 		s.logger.Info("scheduler workers shut down gracefully")
 	case <-timer.C:
 		s.logger.Warn("scheduler worker shutdown timed out; canceling remaining in-progress checks",
-			slog.Duration("timeout", s.shutdownTimeout),
+			slog.Duration("timeout", defaultShutdownTimeout),
 		)
 		workerCancel()
 		<-done
@@ -200,16 +168,16 @@ func (s *Scheduler) PollOnce(ctx context.Context) {
 		return
 	}
 
-	freeSlots := s.workerCount - s.inFlight.Len()
+	freeSlots := s.pool.workerCount - s.inFlight.Len()
 	if freeSlots <= 0 {
 		return
 	}
 
 	claimLimit := freeSlots
-	if s.batchLimit > 0 && s.batchLimit < claimLimit {
-		claimLimit = s.batchLimit
+	if store.DefaultDueBatchLimit < claimLimit {
+		claimLimit = store.DefaultDueBatchLimit
 	}
-	if queueCap := s.pool.QueueCap(); queueCap > 0 && queueCap < claimLimit {
+	if queueCap := cap(s.pool.queue); queueCap > 0 && queueCap < claimLimit {
 		claimLimit = queueCap
 	}
 

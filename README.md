@@ -4,10 +4,11 @@ Pulse is a lightweight, demo-grade API uptime monitor written in Go and backed b
 
 ## Features
 
+- **Independent API and Worker Services**: Runs as two separate Go executables (`pulse-api` and `pulse-worker`) that share PostgreSQL and operate independently without requiring each other to be running.
 - **API Uptime Monitoring**: Periodic HTTP/HTTPS checks with status transitions (`UNKNOWN`, `UP`, and `DOWN` after 3 consecutive failures).
 - **Per-Client API-Key Authentication**: Administrator-provisioned client API keys (`pulse_<key-uuid>_<secret>`, stored as SHA-256 hashes) with tenant-isolated monitor CRUD, history, and stats, plus key revocation.
 - **Monitor History & Statistics**: Recent check history and sliding-window availability and average latency metrics (with 90-day background check retention).
-- **PostgreSQL-Backed Scheduling & Coordination**: Multi-instance due-monitor claiming via `SELECT ... FOR UPDATE SKIP LOCKED`, expiring leases, and claim-token fencing.
+- **PostgreSQL-Backed Scheduling & Coordination**: Multi-worker due-monitor claiming via `SELECT ... FOR UPDATE SKIP LOCKED`, expiring leases, and claim-token fencing.
 - **Bounded Worker Pool**: Fixed-size goroutine pool and bounded in-memory work channel sized to `WORKER_COUNT`, with in-flight deduplication.
 - **Basic SSRF Protections**: Scheme validation, credential rejection, proxy/redirect disabling, and dial-path DNS/IP filtering against loopback, private, link-local, multicast, and reserved ranges.
 
@@ -20,11 +21,25 @@ Pulse is a lightweight, demo-grade API uptime monitor written in Go and backed b
 
 ## Architecture
 
-Each Pulse instance runs as a single Go process containing the REST API server, a 1-second background scheduler, a bounded in-memory work channel, a fixed worker pool, an HTTP checker, and a daily retention loop.
+Pulse is split into two independently deployable Go services that share the same PostgreSQL database:
 
-PostgreSQL is the single source of truth and coordinates work across independent Pulse instances using row-level claims (`SELECT ... FOR UPDATE SKIP LOCKED`), expiring leases, and claim-token fencing. Outbound HTTP checks execute outside database transactions, and results commit atomically with schedule updates.
+1. **Pulse API Service (`cmd/pulse-api`)**:
+   - Exclusively serves HTTP requests (`/healthz`, `/readyz`, `/api/v1/admin/*`, and `/api/v1/*`).
+   - Enforces admin and per-client API-key authentication, tenant isolation, monitor CRUD, check history retrieval, and uptime statistics queries.
+   - Does **not** run the scheduler ticker, worker pool, outbound target checks, or retention cleanup.
+2. **Pulse Worker Service (`cmd/pulse-worker`)**:
+   - Exclusively runs background monitoring: the 1-second scheduler ticker, bounded in-memory work channel, fixed-size worker pool (`WORKER_COUNT`), SSRF-safe outbound HTTP checker, transactional result persistence, and daily 90-day check retention loop.
+   - Does **not** initialize or expose the HTTP API server.
 
-Each instance maintains its own bounded in-memory work channel and worker pool (`WORKER_COUNT`). The in-memory queue is **not durable** and does not survive process restarts; if an instance stops or the queue is full, claims are released or expire so monitors remain eligible for future checks. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full details.
+PostgreSQL is the single source of truth shared by both services:
+- Both services open their own `pgxpool` connection pools directly to PostgreSQL (capped per process by `DB_MAX_CONNS`).
+- The API service reads and writes `clients`, `api_keys`, `monitors`, and reads `check_results`.
+- Worker processes coordinate due-monitor execution globally across all clients using row-level claims (`SELECT ... FOR UPDATE SKIP LOCKED`), expiring leases, and claim-token fencing. Outbound HTTP checks execute outside database transactions, and results commit atomically with schedule updates.
+- Neither service depends on the other to start or operate:
+  - Stopping the `worker` service stops background health checks and retention cleanup, while the `api` service continues serving monitor management, history, and stats requests normally.
+  - Stopping the `api` service stops HTTP API access, while running `worker` processes continue claiming due monitors, executing checks, persisting results, and running retention cleanup.
+
+Each worker instance maintains its own bounded in-memory work channel and worker pool (`WORKER_COUNT`). The in-memory queue is **not durable** and does not survive process restarts; if a worker stops or its queue is full, claims are released or expire so monitors remain eligible for future checks. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full details.
 
 ## Prerequisites
 
@@ -41,14 +56,38 @@ Each instance maintains its own bounded in-memory work channel and worker pool (
    ```
 3. **Configure required variables in `.env`**:
    - `DATABASE_URL`: Your Supabase Session Pooler PostgreSQL URL.
-   - `PULSE_ADMIN_KEY`: An administrator key (at least 32 characters), generated locally with:
+   - `PULSE_ADMIN_KEY`: An administrator key (at least 32 characters, required by the `api` service), generated locally with:
      ```bash
      openssl rand -hex 32
      ```
-4. **Start Pulse** with Docker Compose:
+4. **Start both services** with Docker Compose:
    ```bash
    docker compose up --build -d
    ```
+
+## Service Lifecycle & Scaling
+
+Both `api` and `worker` are built from the same [Dockerfile](Dockerfile) image and managed independently in [docker-compose.yml](docker-compose.yml):
+
+- **Start both services**:
+  ```bash
+  docker compose up -d
+  ```
+- **Start or stop only the API** (background monitoring by running workers continues uninterrupted):
+  ```bash
+  docker compose up -d api
+  docker compose stop api
+  ```
+- **Start or stop only the worker** (stops background monitoring; the API remains fully operational):
+  ```bash
+  docker compose up -d worker
+  docker compose stop worker
+  ```
+- **Scale worker replicas independently** (workers coordinate via PostgreSQL `FOR UPDATE SKIP LOCKED`):
+  ```bash
+  docker compose up -d --scale worker=3
+  ```
+  Ensure total database connections across all running API and worker containers remain below your PostgreSQL/pooler connection limit (`total_instances * DB_MAX_CONNS`).
 
 ## Basic Usage
 
@@ -97,7 +136,7 @@ See [docs/API.md](docs/API.md) for complete request/response schemas and validat
 
 ## Limitations
 
-- **Local demo-grade project**: Intended for local demonstration; no cloud deployment, autoscaling, or load testing has been performed.
-- **Non-durable in-memory queue**: Queued check tasks in an instance's work channel do not survive process restarts, and missed intervals during downtime are not replayed.
-- **At-least-once checks**: Claim-token fencing prevents stale DB overwrites, but an outbound HTTP check can repeat if a process crashes after the HTTP request and before the DB commit.
+- **Local demo-grade project**: Intended for local demonstration; independent service processes and PostgreSQL coordination support independent scaling, but no production deployment, dynamic autoscaling, or load testing has been performed.
+- **Non-durable in-memory queue**: Queued check tasks in a worker instance's work channel do not survive process restarts, and missed intervals during worker downtime are not replayed.
+- **At-least-once checks**: Claim-token fencing prevents stale DB overwrites, but an outbound HTTP check can repeat if a worker process crashes after the HTTP request and before the DB commit.
 - **Basic SSRF protections**: Dial-path IP and DNS validation are basic application-level safeguards, not a production-grade network egress firewall.

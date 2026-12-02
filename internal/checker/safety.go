@@ -34,21 +34,6 @@ type Target struct {
 	hostHeader string // Preserved Host header (e.g. "example.com" or "example.com:8080")
 }
 
-// RawURL returns the original validated URL.
-func (t *Target) RawURL() string {
-	return t.rawURL
-}
-
-// URL returns the parsed *url.URL structure.
-func (t *Target) URL() *url.URL {
-	return t.parsedURL
-}
-
-// HostHeader returns the preserved host header to send in outbound requests.
-func (t *Target) HostHeader() string {
-	return t.hostHeader
-}
-
 // SanitizedURL returns the URL stripped of query parameters and fragments,
 // safe for logging or error reporting without leaking query string parameters.
 func (t *Target) SanitizedURL() string {

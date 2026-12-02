@@ -205,90 +205,23 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // Server encapsulates the HTTP server, configured timeouts, and graceful shutdown lifecycle.
 type Server struct {
-	httpServer      *http.Server
-	logger          *slog.Logger
-	shutdownTimeout time.Duration
-	readyChecker    ReadyChecker
-	monitorRepo     MonitorRepository
-	adminRepo       AdminRepository
-	clientAuth      ClientAuthenticator
-	adminKey        string
+	httpServer *http.Server
+	logger     *slog.Logger
 }
 
-// Option provides functional options for configuring a Server instance.
-type Option func(*Server)
-
-func (s *Server) rebuildRouter() {
-	s.httpServer.Handler = NewRouter(RouterConfig{
-		Logger:       s.logger,
-		MonitorRepo:  s.monitorRepo,
-		AdminRepo:    s.adminRepo,
-		ClientAuth:   s.clientAuth,
-		ReadyChecker: s.readyChecker,
-		AdminKey:     s.adminKey,
-	})
-}
-
-// WithAdminKey configures the administrator Bearer token protecting /api/v1/admin/* routes.
-func WithAdminKey(key string) Option {
-	return func(s *Server) {
-		s.adminKey = key
-		s.rebuildRouter()
-	}
-}
-
-// WithReadyChecker configures the database connectivity checker for the GET /readyz probe.
-func WithReadyChecker(checker ReadyChecker) Option {
-	return func(s *Server) {
-		s.readyChecker = checker
-		s.rebuildRouter()
-	}
-}
-
-// WithMonitorRepository configures the repository for tenant-scoped monitor CRUD routes.
-func WithMonitorRepository(repo MonitorRepository) Option {
-	return func(s *Server) {
-		s.monitorRepo = repo
-		s.rebuildRouter()
-	}
-}
-
-// WithAdminRepository configures the repository for administrator client and API-key routes.
-func WithAdminRepository(repo AdminRepository) Option {
-	return func(s *Server) {
-		s.adminRepo = repo
-		s.rebuildRouter()
-	}
-}
-
-// WithClientAuthenticator configures the PostgreSQL-backed lookup for client Bearer API keys.
-func WithClientAuthenticator(auth ClientAuthenticator) Option {
-	return func(s *Server) {
-		s.clientAuth = auth
-		s.rebuildRouter()
-	}
-}
-
-// WithShutdownTimeout customizes the graceful shutdown deadline timeout.
-func WithShutdownTimeout(d time.Duration) Option {
-	return func(s *Server) {
-		if d > 0 {
-			s.shutdownTimeout = d
-		}
-	}
-}
-
-// NewServer creates a new HTTP server configured with sensible local-service timeouts.
-func NewServer(addr string, logger *slog.Logger, opts ...Option) *Server {
+// NewServer creates a new HTTP server configured with sensible local-service timeouts
+// and builds the API router once from cfg.
+func NewServer(addr string, cfg RouterConfig) *Server {
+	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	s := &Server{
-		logger:          logger,
-		shutdownTimeout: DefaultShutdownTimeout,
+	return &Server{
+		logger: logger,
 		httpServer: &http.Server{
 			Addr:              addr,
+			Handler:           NewRouter(cfg),
 			ReadHeaderTimeout: DefaultReadHeaderTimeout,
 			ReadTimeout:       DefaultReadTimeout,
 			WriteTimeout:      DefaultWriteTimeout,
@@ -296,16 +229,6 @@ func NewServer(addr string, logger *slog.Logger, opts ...Option) *Server {
 			MaxHeaderBytes:    DefaultMaxHeaderBytes,
 		},
 	}
-
-	for _, opt := range opts {
-		opt(s)
-	}
-
-	if s.httpServer.Handler == nil {
-		s.rebuildRouter()
-	}
-
-	return s
 }
 
 // Run starts listening on the configured address and accepts connections until ctx is canceled,
@@ -337,7 +260,7 @@ func (s *Server) serve(ctx context.Context, ln net.Listener) error {
 		s.logger.Info("shutdown signal received; commencing graceful http server shutdown")
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), s.shutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), DefaultShutdownTimeout)
 	defer cancel()
 
 	if shutdownErr := s.httpServer.Shutdown(shutdownCtx); shutdownErr != nil {

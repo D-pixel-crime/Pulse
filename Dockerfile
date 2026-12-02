@@ -12,8 +12,9 @@ RUN go mod download
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 
-# Build statically linked binary
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/pulse ./cmd/pulse
+# Build statically linked binaries for both services
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/pulse-api ./cmd/pulse-api \
+    && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/pulse-worker ./cmd/pulse-worker
 
 FROM alpine:3
 
@@ -24,7 +25,8 @@ RUN apk add --no-cache ca-certificates tzdata \
 
 WORKDIR /app
 
-COPY --from=builder /out/pulse /app/pulse
+COPY --from=builder /out/pulse-api /app/pulse-api
+COPY --from=builder /out/pulse-worker /app/pulse-worker
 
 USER pulse
 
@@ -32,4 +34,4 @@ EXPOSE 8080
 
 ENV APP_ADDR=0.0.0.0:8080
 
-ENTRYPOINT ["/app/pulse"]
+CMD ["/app/pulse-api"]

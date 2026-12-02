@@ -90,13 +90,3 @@ func (p *WorkerPool) Close() {
 func (p *WorkerPool) Wait() {
 	p.wg.Wait()
 }
-
-// WorkerCount returns the configured fixed number of worker goroutines.
-func (p *WorkerPool) WorkerCount() int {
-	return p.workerCount
-}
-
-// QueueCap returns the fixed capacity of the bounded work queue.
-func (p *WorkerPool) QueueCap() int {
-	return cap(p.queue)
-}

@@ -83,11 +83,11 @@ func SanitizeErrorMessage(rawMsg string, target *Target) string {
 
 	// Strip exact raw URL if present, replacing with sanitized URL
 	if target != nil {
-		if rawURL := target.RawURL(); rawURL != "" && strings.Contains(msg, rawURL) {
-			msg = strings.ReplaceAll(msg, rawURL, target.SanitizedURL())
+		if target.rawURL != "" && strings.Contains(msg, target.rawURL) {
+			msg = strings.ReplaceAll(msg, target.rawURL, target.SanitizedURL())
 		}
-		if u := target.URL(); u != nil && u.RawQuery != "" {
-			msg = strings.ReplaceAll(msg, "?"+u.RawQuery, "")
+		if target.parsedURL != nil && target.parsedURL.RawQuery != "" {
+			msg = strings.ReplaceAll(msg, "?"+target.parsedURL.RawQuery, "")
 		}
 	}
 
@@ -129,7 +129,7 @@ func (c *Checker) Check(ctx context.Context, target *Target, timeout time.Durati
 	start := time.Now()
 	checkedAt := start.UTC()
 
-	req, err := http.NewRequestWithContext(checkCtx, http.MethodGet, target.RawURL(), nil)
+	req, err := http.NewRequestWithContext(checkCtx, http.MethodGet, target.rawURL, nil)
 	if err != nil {
 		latency := time.Since(start)
 		errMsg := SanitizeErrorMessage(err.Error(), target)
@@ -143,7 +143,7 @@ func (c *Checker) Check(ctx context.Context, target *Target, timeout time.Durati
 	}
 
 	// Preserve original hostname for HTTP Host header and TLS SNI
-	req.Host = target.HostHeader()
+	req.Host = target.hostHeader
 	req.Header.Set("User-Agent", "Pulse-Monitor/1.0")
 
 	resp, err := c.client.Do(req)
