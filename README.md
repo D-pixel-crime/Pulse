@@ -1,351 +1,103 @@
 # Pulse
 
-Pulse is a lightweight, demo-grade API uptime monitor written in Go and backed by hosted PostgreSQL (Supabase).
+Pulse is a lightweight, demo-grade API uptime monitor written in Go and backed by PostgreSQL (Supabase). It periodically checks HTTP/HTTPS endpoints, records response status and latency, evaluates health state transitions, and exposes a REST API for tenant-scoped monitor management and uptime statistics.
 
-Pulse runs locally via Docker Compose (or directly on the host) and connects to Supabase using the IPv4-compatible shared Session Pooler on port 5432 with SSL required. Pulse is **designed to support horizontal scaling through multiple instances sharing PostgreSQL**: PostgreSQL coordinates monitor claims across independent instances using row-level locking (`SELECT ... FOR UPDATE SKIP LOCKED`), expiring leases, and claim-token fencing.
+## Features
 
-Each instance maintains its own bounded worker pool and in-memory work channel (sized to `WORKER_COUNT`). It periodically executes outbound HTTP/HTTPS health checks against registered endpoints across all clients, tracks monitor health state transitions, stores check history in PostgreSQL, and exposes a REST API with administrator key provisioning and per-client API-key authentication with tenant-level monitor isolation.
+- **API Uptime Monitoring**: Periodic HTTP/HTTPS checks with status transitions (`UNKNOWN`, `UP`, and `DOWN` after 3 consecutive failures).
+- **Per-Client API-Key Authentication**: Administrator-provisioned client API keys (`pulse_<key-uuid>_<secret>`, stored as SHA-256 hashes) with tenant-isolated monitor CRUD, history, and stats, plus key revocation.
+- **Monitor History & Statistics**: Recent check history and sliding-window availability and average latency metrics (with 90-day background check retention).
+- **PostgreSQL-Backed Scheduling & Coordination**: Multi-instance due-monitor claiming via `SELECT ... FOR UPDATE SKIP LOCKED`, expiring leases, and claim-token fencing.
+- **Bounded Worker Pool**: Fixed-size goroutine pool and bounded in-memory work channel sized to `WORKER_COUNT`, with in-flight deduplication.
+- **Basic SSRF Protections**: Scheme validation, credential rejection, proxy/redirect disabling, and dial-path DNS/IP filtering against loopback, private, link-local, multicast, and reserved ranges.
 
-> **Architecture & Scope**:
-> - `/healthz` and `/readyz` remain public.
-> - `/api/v1/admin/*` routes require `Authorization: Bearer <PULSE_ADMIN_KEY>` (minimum 32 characters) for provisioning clients and issuing or revoking client API keys.
-> - All other `/api/v1/*` routes require a per-client Bearer API key (`pulse_<key-uuid>_<secret>`), restricting monitor CRUD, check history, and statistics to the authenticated client.
-> - This is API-key-based client authentication (no public self-registration, user logins, passwords, sessions, or OAuth).
-> - Cloud deployment (AWS, ECS, EC2, autoscaling) is explicitly out of scope. While the PostgreSQL-backed claim and lease architecture is designed to support multiple instances sharing a database, outbound HTTP check execution is at-least-once rather than exactly-once, and horizontal autoscaling has not been deployed or load-tested.
+## Tech Stack
 
----
+- **Go** (standard library `net/http`, `log/slog`, `crypto/rand`, `crypto/sha256`)
+- **PostgreSQL / Supabase**
+- **pgx/v5** (`pgxpool`)
+- **Docker / Docker Compose**
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    subgraph Instance1["Pulse Instance 1"]
-        API1["REST API Server (APP_ADDR)"]
-        Scheduler1["In-Process Scheduler (1s ticker)"]
-        InFlight1["In-Flight Set (local dedup)"]
-        Queue1["Bounded Work Channel (cap = WORKER_COUNT)"]
-        Workers1["Worker Pool (5 workers default)"]
-        Checker1["Safe HTTP Checker (Basic SSRF Protection)"]
-    end
+Each Pulse instance runs as a single Go process containing the REST API server, a 1-second background scheduler, a bounded in-memory work channel, a fixed worker pool, an HTTP checker, and a daily retention loop.
 
-    subgraph Instance2["Pulse Instance 2 (Optional Replica)"]
-        API2["REST API Server (APP_ADDR)"]
-        Scheduler2["In-Process Scheduler (1s ticker)"]
-        InFlight2["In-Flight Set (local dedup)"]
-        Queue2["Bounded Work Channel (cap = WORKER_COUNT)"]
-        Workers2["Worker Pool (5 workers default)"]
-        Checker2["Safe HTTP Checker (Basic SSRF Protection)"]
-    end
+PostgreSQL is the single source of truth and coordinates work across independent Pulse instances using row-level claims (`SELECT ... FOR UPDATE SKIP LOCKED`), expiring leases, and claim-token fencing. Outbound HTTP checks execute outside database transactions, and results commit atomically with schedule updates.
 
-    DB[("Supabase PostgreSQL\n(clients, api_keys, monitors, check_results)")]
-    Targets["Target HTTP/HTTPS Endpoints"]
-
-    API1 -->|"Auth, Admin, Tenant-Scoped CRUD/Stats, /readyz"| DB
-    API2 -->|"Auth, Admin, Tenant-Scoped CRUD/Stats, /readyz"| DB
-
-    Scheduler1 -->|"Global Claim Due Monitors\n(FOR UPDATE SKIP LOCKED)"| DB
-    Scheduler2 -->|"Global Claim Due Monitors\n(FOR UPDATE SKIP LOCKED)"| DB
-
-    Scheduler1 -->|"Deduplicate"| InFlight1
-    Scheduler1 -->|"Non-blocking send"| Queue1
-    Queue1 -->|"Dequeue"| Workers1
-    Workers1 -->|"HTTP GET"| Checker1
-    Checker1 -->|"Outbound request"| Targets
-    Workers1 -->|"Tx: insert check_results + fenced update"| DB
-    Workers1 -->|"Release marker"| InFlight1
-
-    Scheduler2 -->|"Deduplicate"| InFlight2
-    Scheduler2 -->|"Non-blocking send"| Queue2
-    Queue2 -->|"Dequeue"| Workers2
-    Workers2 -->|"HTTP GET"| Checker2
-    Checker2 -->|"Outbound request"| Targets
-    Workers2 -->|"Tx: insert check_results + fenced update"| DB
-    Workers2 -->|"Release marker"| InFlight2
-```
-
-### Architectural Principles
-
-1. **PostgreSQL as Source of Truth & Coordination Tier**:
-   - PostgreSQL stores all durable state in four relational tables: `clients`, `api_keys`, `monitors`, and `check_results`. There is no persistent jobs table or external message broker.
-   - Multi-instance coordination is handled natively in PostgreSQL via `ClaimDueMonitors` using `SELECT ... FOR UPDATE OF m SKIP LOCKED`. Claimed monitors receive a fresh UUID `claim_token` and an expiring lease (`claim_expires_at = db_clock.current_time + timeout_seconds + 30s`) without advancing `next_check_at`.
-   - **Global Scheduling & Retention**: The scheduler, worker pool, and 90-day check retention loop operate globally across all clients' monitors.
-   - **Claim-Token Fencing**: Workers perform outbound HTTP requests outside database transactions, then commit results within a transaction that verifies `m.claim_token = $6 AND m.claim_expires_at > db_clock.current_time`. Stale workers whose leases expired cannot overwrite newer claims.
-
-2. **In-Process Queue vs. Durable Storage**:
-   - **PostgreSQL**: Stores clients, SHA-256 key hashes, monitor configuration, current health status, and check history.
-   - **PostgreSQL Claims**: Coordinate work safely between independent application instances.
-   - **In-Memory Channel**: Temporarily holds claimed work items dispatched to local worker goroutines within that process. The channel is bounded (capacity equals `WORKER_COUNT`), is not durable, and does not survive process restarts. If the channel is full, the claim is released immediately in PostgreSQL so it remains due on the next tick.
-
-3. **Administrator Provisioning & Per-Client API-Key Authentication**:
-   - **Administrator Credential (`PULSE_ADMIN_KEY`)**: Minimum 32 characters, validated via SHA-256 + `crypto/subtle.ConstantTimeCompare`, protecting `/api/v1/admin/*` endpoints. It cannot be used to access client monitor endpoints.
-   - **Per-Client API Keys**: Created exclusively by the administrator (`pulse_<key-uuid>_<secret>`, using 32 random bytes from `crypto/rand` encoded as hex). The full API key is displayed **only once** when issued; PostgreSQL stores only the SHA-256 hash (`BYTEA`).
-   - **Key Revocation**: `DELETE /api/v1/admin/api-keys/{key_id}` sets `revoked_at` without deleting the record. Revoked keys fail authentication (`401 Unauthorized`) immediately on subsequent requests.
-   - **Tenant Isolation**: After authenticating a client's API key, its `client_id` is attached to the request context and enforced in every SQL query for monitors, check history, and statistics. Accessing another client's monitor returns `404 Not Found`.
-
----
+Each instance maintains its own bounded in-memory work channel and worker pool (`WORKER_COUNT`). The in-memory queue is **not durable** and does not survive process restarts; if an instance stops or the queue is full, claims are released or expire so monitors remain eligible for future checks. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for full details.
 
 ## Prerequisites
 
-- **Go**: Version 1.27+ matching `go.mod` (for direct host runs and verification).
-- **Docker**: Docker Desktop with WSL integration, or Docker Engine inside WSL.
-- **Supabase Project**: A Supabase PostgreSQL database reachable via the IPv4-compatible shared Session Pooler on port 5432 with SSL required.
+- **Go**: Version `1.27.3` (or compatible Go 1.27+ as specified in [go.mod](go.mod))
+- **Docker**: Docker Engine / Docker Compose
+- **Supabase**: A PostgreSQL database reachable via Supabase's IPv4-compatible shared Session Pooler (port `5432`, `sslmode=require`)
 
----
+## Setup
 
-## Database Setup
+1. **Initialize the database schema** once by pasting [internal/db/schema.sql](internal/db/schema.sql) into the Supabase **SQL Editor** and running it.
+2. **Create your local `.env` file** from the template:
+   ```bash
+   cp .env.example .env
+   ```
+3. **Configure required variables in `.env`**:
+   - `DATABASE_URL`: Your Supabase Session Pooler PostgreSQL URL.
+   - `PULSE_ADMIN_KEY`: An administrator key (at least 32 characters), generated locally with:
+     ```bash
+     openssl rand -hex 32
+     ```
+4. **Start Pulse** with Docker Compose:
+   ```bash
+   docker compose up --build -d
+   ```
 
-Pulse does not use database migration frameworks (e.g., Goose, Flyway, Migrate) or automatic schema execution on application startup. The complete, idempotent schema is defined in a single file:
+## Basic Usage
 
-[`internal/db/schema.sql`](internal/db/schema.sql)
-
-To initialize a Supabase database:
-
-1. Open the **Supabase Dashboard** and navigate to the **SQL Editor**.
-2. Open [`internal/db/schema.sql`](internal/db/schema.sql) in this repository.
-3. Copy the entire SQL content into a new query window in Supabase and execute it once.
-4. Verify in the **Table Editor** that `clients`, `api_keys`, `monitors`, and `check_results` and their associated indexes exist.
-
----
-
-## Environment Setup
-
-Pulse reads configuration from environment variables defined in [`internal/config/config.go`](internal/config/config.go). A template is available in [`.env.example`](.env.example).
-
-Generate a random 32+ character `PULSE_ADMIN_KEY` (for example, `openssl rand -hex 32`) and configure it alongside `DATABASE_URL` in your local `.env` file before starting Pulse.
-
-| Variable | Description |
-|---|---|
-| `DATABASE_URL` | Supabase IPv4 shared Session Pooler connection string (port 5432, `sslmode=require`) |
-| `PULSE_ADMIN_KEY` | Administrator Bearer secret for `/api/v1/admin/*` routes (minimum 32 characters) |
-| `APP_ADDR` | Listen address (`0.0.0.0:8080` in container; defaults to `127.0.0.1:8080` on host) |
-| `DB_MAX_CONNS` | Maximum database connections per instance (default `5`, range `1`–`20`) |
-| `WORKER_COUNT` | Fixed worker pool size and work queue channel capacity (default `5`, range `1`–`64`) |
-| `SCHEDULER_POLL_INTERVAL` | Poller tick duration for claiming due monitors (default `1s`) |
-
-> [!NOTE]
-> Go does not automatically load `.env` files when executed directly on the host. Docker Compose automatically handles `.env` variable interpolation for the container. Never commit `.env` or secret values to Git.
-
----
-
-## Running with Docker Compose
-
-Start the Pulse application container:
+Verify process liveness and database readiness:
 
 ```bash
-docker compose up --build -d
-```
-
-Check process logs:
-
-```bash
-docker compose logs -f app
-```
-
-Shut down the application:
-
-```bash
-docker compose down
-```
-
-> [!NOTE]
-> Do not use `docker compose down -v` as routine shutdown. Pulse connects to hosted Supabase PostgreSQL; there is no local database volume to purge.
-
----
-
-## Health Verification
-
-Verify application liveness and Supabase database readiness using `curl`:
-
-```bash
-# Check process liveness
 curl http://127.0.0.1:8080/healthz
-
-# Check database readiness (verifies active connectivity to Supabase)
 curl http://127.0.0.1:8080/readyz
 ```
 
-Expected outputs:
-- `/healthz`: `{"status":"ok"}`
-- `/readyz`: `{"status":"ready"}` (returns HTTP 503 `{"status":"unavailable","error":"database unavailable"}` if Supabase is unreachable or uninitialized).
-
----
-
-## Demonstration Walkthrough
-
-The walkthrough below uses `jq` so that returned client IDs and one-time API keys are captured directly into shell variables without printing secrets to terminal logs or recording literal keys in shell history.
-
-### 1. Provision Clients as Administrator
-
-Prompt for your administrator key without echoing it or recording it in shell history (never use `PULSE_ADMIN_KEY` for `/api/v1/monitors`):
+Create a client using your `PULSE_ADMIN_KEY` (save the returned `api_key.key` immediately—it is displayed only once):
 
 ```bash
-read -r -s -p "PULSE_ADMIN_KEY: " PULSE_ADMIN_KEY && printf '\n' && export PULSE_ADMIN_KEY
-```
-
-Create **Client A** and capture `CLIENT_A_ID`, `KEY_A_ID`, and its one-time key `CLIENT_A_KEY` without printing the secret:
-
-```bash
-CLIENT_A_RESP=$(curl -s -X POST http://127.0.0.1:8080/api/v1/admin/clients \
-  -H "Authorization: Bearer ${PULSE_ADMIN_KEY}" \
+curl -s -X POST http://127.0.0.1:8080/api/v1/admin/clients \
+  -H "Authorization: Bearer <your-pulse-admin-key>" \
   -H "Content-Type: application/json" \
-  -d '{"name":"Client A"}')
-export CLIENT_A_ID=$(printf '%s' "${CLIENT_A_RESP}" | jq -r '.client.id')
-export KEY_A_ID=$(printf '%s' "${CLIENT_A_RESP}" | jq -r '.api_key.id')
-export CLIENT_A_KEY=$(printf '%s' "${CLIENT_A_RESP}" | jq -r '.api_key.key')
-unset CLIENT_A_RESP
-printf 'CLIENT_A_ID=%s\nKEY_A_ID=%s\n' "${CLIENT_A_ID}" "${KEY_A_ID}"
+  -d '{"name":"Client A"}'
 ```
 
-Create **Client B** and capture `CLIENT_B_ID` and its one-time key `CLIENT_B_KEY` without printing the secret:
+Create a monitor using the client's API key:
 
 ```bash
-CLIENT_B_RESP=$(curl -s -X POST http://127.0.0.1:8080/api/v1/admin/clients \
-  -H "Authorization: Bearer ${PULSE_ADMIN_KEY}" \
+curl -s -X POST http://127.0.0.1:8080/api/v1/monitors \
+  -H "Authorization: Bearer <client-api-key>" \
   -H "Content-Type: application/json" \
-  -d '{"name":"Client B"}')
-export CLIENT_B_ID=$(printf '%s' "${CLIENT_B_RESP}" | jq -r '.client.id')
-export CLIENT_B_KEY=$(printf '%s' "${CLIENT_B_RESP}" | jq -r '.api_key.key')
-unset CLIENT_B_RESP
-printf 'CLIENT_B_ID=%s\n' "${CLIENT_B_ID}"
+  -d '{"name":"Example API","url":"https://example.com","interval_seconds":60,"timeout_seconds":5}'
 ```
 
-### 2. Verify Authentication Boundaries
+## API Endpoints
 
-Unauthenticated requests, malformed keys, or using `PULSE_ADMIN_KEY` on client routes return `401 Unauthorized`:
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| `GET` | `/healthz` | Public | Process liveness probe |
+| `GET` | `/readyz` | Public | Database connectivity readiness probe |
+| `POST` | `/api/v1/admin/clients` | Admin Key | Create a client and issue its initial API key |
+| `POST` | `/api/v1/admin/clients/{client_id}/api-keys` | Admin Key | Issue an additional API key for a client |
+| `DELETE` | `/api/v1/admin/api-keys/{key_id}` | Admin Key | Revoke an API key |
+| `POST` | `/api/v1/monitors` | Client Key | Create a monitor for the authenticated client |
+| `GET` | `/api/v1/monitors` | Client Key | List monitors for the authenticated client |
+| `GET` | `/api/v1/monitors/{id}` | Client Key | Get monitor details by ID (tenant-scoped) |
+| `DELETE` | `/api/v1/monitors/{id}` | Client Key | Delete a monitor and cascade its check history |
+| `GET` | `/api/v1/monitors/{id}/checks` | Client Key | List recent check results for a monitor |
+| `GET` | `/api/v1/monitors/{id}/stats` | Client Key | Get uptime and latency stats for a monitor |
 
-```bash
-curl -i http://127.0.0.1:8080/api/v1/monitors
-curl -i http://127.0.0.1:8080/api/v1/monitors -H "Authorization: Bearer ${PULSE_ADMIN_KEY}"
-```
-
-Using a client key on an admin endpoint also returns `401 Unauthorized`:
-
-```bash
-curl -i -X POST http://127.0.0.1:8080/api/v1/admin/clients \
-  -H "Authorization: Bearer ${CLIENT_A_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Unauthorized"}'
-```
-
-### 3. Create & Manage Monitors (Tenant-Scoped)
-
-Create a monitor as Client A and capture its monitor ID:
-
-```bash
-MONITOR_A_ID=$(curl -s -X POST http://127.0.0.1:8080/api/v1/monitors \
-  -H "Authorization: Bearer ${CLIENT_A_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "Example Public API",
-    "url": "https://example.com",
-    "interval_seconds": 30,
-    "timeout_seconds": 5
-  }' | jq -r '.id')
-printf 'MONITOR_A_ID=%s\n' "${MONITOR_A_ID}"
-```
-
-List monitors, retrieve check history, and inspect sliding-window statistics as Client A:
-
-```bash
-curl -s "http://127.0.0.1:8080/api/v1/monitors" \
-  -H "Authorization: Bearer ${CLIENT_A_KEY}"
-
-curl -s "http://127.0.0.1:8080/api/v1/monitors/${MONITOR_A_ID}" \
-  -H "Authorization: Bearer ${CLIENT_A_KEY}"
-
-curl -s "http://127.0.0.1:8080/api/v1/monitors/${MONITOR_A_ID}/checks?limit=10" \
-  -H "Authorization: Bearer ${CLIENT_A_KEY}"
-
-curl -s "http://127.0.0.1:8080/api/v1/monitors/${MONITOR_A_ID}/stats?hours=24" \
-  -H "Authorization: Bearer ${CLIENT_A_KEY}"
-```
-
-Client B cannot list, view, inspect history/stats for, or delete Client A's monitor (`404 Not Found` for single-resource operations, empty list for `GET /api/v1/monitors`):
-
-```bash
-curl -s "http://127.0.0.1:8080/api/v1/monitors" \
-  -H "Authorization: Bearer ${CLIENT_B_KEY}"
-
-curl -i "http://127.0.0.1:8080/api/v1/monitors/${MONITOR_A_ID}" \
-  -H "Authorization: Bearer ${CLIENT_B_KEY}"
-
-curl -i "http://127.0.0.1:8080/api/v1/monitors/${MONITOR_A_ID}/checks" \
-  -H "Authorization: Bearer ${CLIENT_B_KEY}"
-
-curl -i -X DELETE "http://127.0.0.1:8080/api/v1/monitors/${MONITOR_A_ID}" \
-  -H "Authorization: Bearer ${CLIENT_B_KEY}"
-```
-
-### 4. Revoke an API Key and Issue a Replacement Key
-
-Revoke Client A's key using the captured `KEY_A_ID`:
-
-```bash
-curl -i -X DELETE "http://127.0.0.1:8080/api/v1/admin/api-keys/${KEY_A_ID}" \
-  -H "Authorization: Bearer ${PULSE_ADMIN_KEY}"
-```
-
-Returns `204 No Content`. Subsequent requests using `CLIENT_A_KEY` immediately fail with `401 Unauthorized`, while `CLIENT_B_KEY` continues to work:
-
-```bash
-curl -i "http://127.0.0.1:8080/api/v1/monitors" \
-  -H "Authorization: Bearer ${CLIENT_A_KEY}"
-
-curl -i "http://127.0.0.1:8080/api/v1/monitors" \
-  -H "Authorization: Bearer ${CLIENT_B_KEY}"
-```
-
-Issue a replacement key for Client A using the previously captured `CLIENT_A_ID` (without printing the secret):
-
-```bash
-CLIENT_A_REPLACEMENT_RESP=$(curl -s -X POST "http://127.0.0.1:8080/api/v1/admin/clients/${CLIENT_A_ID}/api-keys" \
-  -H "Authorization: Bearer ${PULSE_ADMIN_KEY}" \
-  -H "Content-Type: application/json" \
-  -d '{"name":"Replacement key"}')
-export CLIENT_A_KEY=$(printf '%s' "${CLIENT_A_REPLACEMENT_RESP}" | jq -r '.key')
-export KEY_A_ID=$(printf '%s' "${CLIENT_A_REPLACEMENT_RESP}" | jq -r '.id')
-unset CLIENT_A_REPLACEMENT_RESP
-printf 'NEW_KEY_A_ID=%s\n' "${KEY_A_ID}"
-```
-
----
-
-## Optional Multi-Instance Demonstration
-
-To demonstrate multi-instance coordination, you can run two local Pulse processes simultaneously against the same Supabase database:
-- Both instances connect to the same Supabase database with the same `DATABASE_URL` and `PULSE_ADMIN_KEY`.
-- Both schedulers tick every 1 second and run `ClaimDueMonitors` globally across all clients.
-- PostgreSQL executes `SELECT ... FOR UPDATE SKIP LOCKED` so each due monitor is claimed by exactly one instance.
-
-> [!NOTE]
-> Keep `DB_MAX_CONNS` conservative (e.g. 3–5 per instance) so total application connections (`instance_count × DB_MAX_CONNS`) remain well within your Supabase pooler limit.
-
----
+See [docs/API.md](docs/API.md) for complete request/response schemas and validation rules.
 
 ## Limitations
 
-- **At-least-once HTTP Execution**: Network requests are at-least-once. If a crash occurs after HTTP execution but before transaction commit, another instance will retry the check after lease expiration.
-- **In-Memory Channel**: The work queue lives in memory; tasks in the channel do not survive process restarts.
-- **Paused Checks**: Checks pause while application instances are stopped; missed intervals are never replayed upon restart.
-- **API-Key Client Authentication Only**: Authentication uses administrator-provisioned per-client API keys. There is no public self-registration, user login, password auth, or OAuth.
-- **Basic SSRF Protections**: Custom dial-path IP validation and DNS checking are basic safeguards for demo purposes and do not replace production network egress firewalls.
-
----
-
-## Verification Commands
-
-Validate the codebase formatting, compilation, static analysis, and Docker Compose configuration:
-
-```bash
-# Verify formatting (expects clean/empty output)
-gofmt -l .
-
-# Build all packages
-go build ./...
-
-# Static analysis
-go vet ./...
-
-# Validate Docker Compose configuration
-docker compose config --quiet
-```
+- **Local demo-grade project**: Intended for local demonstration; no cloud deployment, autoscaling, or load testing has been performed.
+- **Non-durable in-memory queue**: Queued check tasks in an instance's work channel do not survive process restarts, and missed intervals during downtime are not replayed.
+- **At-least-once checks**: Claim-token fencing prevents stale DB overwrites, but an outbound HTTP check can repeat if a process crashes after the HTTP request and before the DB commit.
+- **Basic SSRF protections**: Dial-path IP and DNS validation are basic application-level safeguards, not a production-grade network egress firewall.

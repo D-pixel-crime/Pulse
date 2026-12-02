@@ -25,7 +25,6 @@ var (
 	ErrProhibitedHost   = errors.New("destination hostname is prohibited")
 	ErrProhibitedIP     = errors.New("destination IP address is in a prohibited range")
 	ErrDisallowedIP     = errors.New("DNS resolution returned a prohibited IP address")
-	ErrMixedDNSAnswers  = errors.New("DNS resolution returned mixed public and prohibited IP addresses")
 )
 
 // Target represents a validated outbound HTTP/HTTPS destination.
@@ -324,23 +323,7 @@ func ValidateTarget(rawURL string) (*Target, error) {
 	}, nil
 }
 
-// Resolver defines the DNS resolution interface required by SafeDialer.
-type Resolver interface {
-	LookupNetIP(ctx context.Context, network, host string) ([]netip.Addr, error)
-}
-
-// ContextDialer defines the socket connection interface.
-type ContextDialer interface {
-	DialContext(ctx context.Context, network, address string) (net.Conn, error)
-}
-
-// DialContextFunc is a functional adapter for ContextDialer.
-type DialContextFunc func(ctx context.Context, network, address string) (net.Conn, error)
-
-// DialContext invokes the underlying function.
-func (f DialContextFunc) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	return f(ctx, network, address)
-}
+const defaultDialTimeout = 10 * time.Second
 
 // SafeDialer manages outbound connections with basic SSRF protections.
 //
@@ -349,51 +332,21 @@ func (f DialContextFunc) DialContext(ctx context.Context, network, address strin
 // These mitigations reduce accidental connection to private or loopback services,
 // but do not provide comprehensive or production-grade isolation.
 type SafeDialer struct {
-	resolver    Resolver
-	dialer      ContextDialer
+	resolver    *net.Resolver
+	dialer      *net.Dialer
 	dialTimeout time.Duration
 }
 
-// SafeDialerOption configures a SafeDialer instance.
-type SafeDialerOption func(*SafeDialer)
-
-// WithResolver configures a custom DNS resolver.
-func WithResolver(r Resolver) SafeDialerOption {
-	return func(d *SafeDialer) {
-		d.resolver = r
-	}
-}
-
-// WithContextDialer configures a custom socket dialer.
-func WithContextDialer(cd ContextDialer) SafeDialerOption {
-	return func(d *SafeDialer) {
-		d.dialer = cd
-	}
-}
-
-// WithDialTimeout configures the dial timeout duration.
-func WithDialTimeout(t time.Duration) SafeDialerOption {
-	return func(d *SafeDialer) {
-		d.dialTimeout = t
-	}
-}
-
 // NewSafeDialer creates a SafeDialer with standard defaults.
-func NewSafeDialer(opts ...SafeDialerOption) *SafeDialer {
-	sd := &SafeDialer{
-		resolver:    net.DefaultResolver,
-		dialTimeout: 10 * time.Second,
-	}
-	for _, opt := range opts {
-		opt(sd)
-	}
-	if sd.dialer == nil {
-		sd.dialer = &net.Dialer{
-			Timeout:   sd.dialTimeout,
+func NewSafeDialer() *SafeDialer {
+	return &SafeDialer{
+		resolver: net.DefaultResolver,
+		dialer: &net.Dialer{
+			Timeout:   defaultDialTimeout,
 			KeepAlive: 30 * time.Second,
-		}
+		},
+		dialTimeout: defaultDialTimeout,
 	}
-	return sd
 }
 
 // DialContext intercepts network connections to validate resolved destination addresses

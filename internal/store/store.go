@@ -27,8 +27,3 @@ type Store struct {
 func New(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
 }
-
-// Pool returns the underlying pgx connection pool.
-func (s *Store) Pool() *pgxpool.Pool {
-	return s.pool
-}

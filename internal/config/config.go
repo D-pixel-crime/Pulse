@@ -52,41 +52,36 @@ func NewDefault() *Config {
 
 // Load loads configuration from environment variables, falling back to standard defaults.
 func Load() (*Config, error) {
-	return LoadWithLookup(os.LookupEnv)
-}
-
-// LoadWithLookup loads configuration using the provided environment lookup function.
-func LoadWithLookup(lookup func(string) (string, bool)) (*Config, error) {
 	cfg := NewDefault()
 
-	if val, ok := lookup("APP_ADDR"); ok {
+	if val, ok := os.LookupEnv("APP_ADDR"); ok {
 		cfg.AppAddr = strings.TrimSpace(val)
 	}
-	if val, ok := lookup("DATABASE_URL"); ok {
+	if val, ok := os.LookupEnv("DATABASE_URL"); ok {
 		cfg.DatabaseURL = strings.TrimSpace(val)
 	}
-	if val, ok := lookup("WORKER_COUNT"); ok {
+	if val, ok := os.LookupEnv("WORKER_COUNT"); ok {
 		n, err := strconv.Atoi(strings.TrimSpace(val))
 		if err != nil {
 			return nil, fmt.Errorf("invalid WORKER_COUNT: %w", err)
 		}
 		cfg.WorkerCount = n
 	}
-	if val, ok := lookup("SCHEDULER_POLL_INTERVAL"); ok {
+	if val, ok := os.LookupEnv("SCHEDULER_POLL_INTERVAL"); ok {
 		d, err := time.ParseDuration(strings.TrimSpace(val))
 		if err != nil {
 			return nil, fmt.Errorf("invalid SCHEDULER_POLL_INTERVAL: %w", err)
 		}
 		cfg.SchedulerPollInterval = d
 	}
-	if val, ok := lookup("DB_MAX_CONNS"); ok {
+	if val, ok := os.LookupEnv("DB_MAX_CONNS"); ok {
 		n, err := strconv.Atoi(strings.TrimSpace(val))
 		if err != nil {
 			return nil, fmt.Errorf("invalid DB_MAX_CONNS: %w", err)
 		}
 		cfg.DBMaxConns = n
 	}
-	if val, ok := lookup("PULSE_ADMIN_KEY"); ok {
+	if val, ok := os.LookupEnv("PULSE_ADMIN_KEY"); ok {
 		cfg.AdminKey = strings.TrimSpace(val)
 	}
 

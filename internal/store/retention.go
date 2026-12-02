@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const (
@@ -18,10 +16,6 @@ const (
 	MaxRetentionBatchSize = 1000
 )
 
-type retentionExecer interface {
-	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
-}
-
 // DeleteExpiredCheckResults deletes at most limit (capped at MaxRetentionBatchSize = 1000)
 // check_results older than the cutoff timestamp using a CTE with row-level locks
 // and FOR UPDATE SKIP LOCKED to safely allow concurrent cleanup passes across multiple instances.
@@ -30,10 +24,7 @@ func (s *Store) DeleteExpiredCheckResults(ctx context.Context, cutoff time.Time,
 	if s == nil || s.pool == nil {
 		return 0, errors.New("store pool must not be nil")
 	}
-	return s.deleteExpiredCheckResultsWithExecer(ctx, s.pool, cutoff, limit)
-}
 
-func (s *Store) deleteExpiredCheckResultsWithExecer(ctx context.Context, ex retentionExecer, cutoff time.Time, limit int) (int64, error) {
 	if cutoff.IsZero() {
 		cutoff = time.Now().Add(-DefaultRetentionPeriod)
 	}
@@ -60,7 +51,7 @@ func (s *Store) deleteExpiredCheckResultsWithExecer(ctx context.Context, ex rete
 		WHERE cr.id = expired.id
 	`
 
-	tag, err := ex.Exec(ctx, deleteExpiredSQL, cutoff, limit)
+	tag, err := s.pool.Exec(ctx, deleteExpiredSQL, cutoff, limit)
 	if err != nil {
 		return 0, fmt.Errorf("failed to delete expired check results: %w", err)
 	}

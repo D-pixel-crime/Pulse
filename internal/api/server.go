@@ -208,22 +208,17 @@ type Server struct {
 	httpServer      *http.Server
 	logger          *slog.Logger
 	shutdownTimeout time.Duration
-	listener        net.Listener
 	readyChecker    ReadyChecker
 	monitorRepo     MonitorRepository
 	adminRepo       AdminRepository
 	clientAuth      ClientAuthenticator
 	adminKey        string
-	customHandler   bool
 }
 
 // Option provides functional options for configuring a Server instance.
 type Option func(*Server)
 
 func (s *Server) rebuildRouter() {
-	if s.customHandler {
-		return
-	}
 	s.httpServer.Handler = NewRouter(RouterConfig{
 		Logger:       s.logger,
 		MonitorRepo:  s.monitorRepo,
@@ -283,21 +278,6 @@ func WithShutdownTimeout(d time.Duration) Option {
 	}
 }
 
-// WithListener sets a custom net.Listener, allowing test suites to inject ephemeral or pre-bound listeners.
-func WithListener(ln net.Listener) Option {
-	return func(s *Server) {
-		s.listener = ln
-	}
-}
-
-// WithHandler overrides the default HTTP handler.
-func WithHandler(h http.Handler) Option {
-	return func(s *Server) {
-		s.customHandler = true
-		s.httpServer.Handler = h
-	}
-}
-
 // NewServer creates a new HTTP server configured with sensible local-service timeouts.
 func NewServer(addr string, logger *slog.Logger, opts ...Option) *Server {
 	if logger == nil {
@@ -331,24 +311,15 @@ func NewServer(addr string, logger *slog.Logger, opts ...Option) *Server {
 // Run starts listening on the configured address and accepts connections until ctx is canceled,
 // at which point it initiates graceful shutdown bounded by the shutdown timeout.
 func (s *Server) Run(ctx context.Context) error {
-	var ln net.Listener
-	var err error
-
-	if s.listener != nil {
-		ln = s.listener
-	} else {
-		ln, err = net.Listen("tcp", s.httpServer.Addr)
-		if err != nil {
-			return fmt.Errorf("http server failed to listen on %s: %w", s.httpServer.Addr, err)
-		}
+	ln, err := net.Listen("tcp", s.httpServer.Addr)
+	if err != nil {
+		return fmt.Errorf("http server failed to listen on %s: %w", s.httpServer.Addr, err)
 	}
 
-	return s.Serve(ctx, ln)
+	return s.serve(ctx, ln)
 }
 
-// Serve serves connections from the given listener until ctx is canceled, then executes
-// signal-aware graceful shutdown within the bounded shutdown deadline.
-func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+func (s *Server) serve(ctx context.Context, ln net.Listener) error {
 	serverErrCh := make(chan error, 1)
 
 	go func() {

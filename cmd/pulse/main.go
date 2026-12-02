@@ -47,7 +47,7 @@ func run() error {
 	defer database.Close()
 
 	// Initialize application composition root
-	application, err := app.New(cfg, logger, app.WithDB(database))
+	application, err := app.New(cfg, database, logger)
 	if err != nil {
 		logger.Error("failed to initialize application", slog.String("error", err.Error()))
 		return fmt.Errorf("application initialization error: %w", err)

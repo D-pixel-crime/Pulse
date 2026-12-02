@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"time"
 
 	"pulse/internal/api"
 	"pulse/internal/checker"
@@ -17,61 +16,14 @@ import (
 
 // App is the root composition point for the Pulse monitoring service.
 type App struct {
-	cfg             *config.Config
-	logger          *slog.Logger
-	server          *api.Server
-	db              *db.DB
-	store           *store.Store
-	checker         *checker.Checker
-	scheduler       *scheduler.Scheduler
-	shutdownTimeout time.Duration
+	cfg       *config.Config
+	logger    *slog.Logger
+	server    *api.Server
+	scheduler *scheduler.Scheduler
 }
 
-// Option configures optional App attributes.
-type Option func(*App)
-
-// WithServer allows injecting a custom or test API server instance.
-func WithServer(s *api.Server) Option {
-	return func(a *App) {
-		a.server = s
-	}
-}
-
-// WithDB configures the database connection for the application.
-func WithDB(database *db.DB) Option {
-	return func(a *App) {
-		a.db = database
-		if database != nil && database.Pool() != nil && a.store == nil {
-			a.store = store.New(database.Pool())
-		}
-	}
-}
-
-// WithStore allows injecting a custom or test store instance.
-func WithStore(s *store.Store) Option {
-	return func(a *App) {
-		a.store = s
-	}
-}
-
-// WithScheduler allows injecting a custom or test scheduler instance.
-func WithScheduler(s *scheduler.Scheduler) Option {
-	return func(a *App) {
-		a.scheduler = s
-	}
-}
-
-// WithShutdownTimeout customizes the bounded graceful-shutdown duration for background workers.
-func WithShutdownTimeout(d time.Duration) Option {
-	return func(a *App) {
-		if d > 0 {
-			a.shutdownTimeout = d
-		}
-	}
-}
-
-// New creates a new App instance with the provided configuration, logger, and options.
-func New(cfg *config.Config, logger *slog.Logger, opts ...Option) (*App, error) {
+// New creates a new App instance wired with the provided configuration, database, and logger.
+func New(cfg *config.Config, database *db.DB, logger *slog.Logger) (*App, error) {
 	if cfg == nil {
 		return nil, errors.New("app: config must not be nil")
 	}
@@ -79,59 +31,55 @@ func New(cfg *config.Config, logger *slog.Logger, opts ...Option) (*App, error) 
 		logger = slog.Default()
 	}
 
-	appInstance := &App{
-		cfg:             cfg,
-		logger:          logger,
-		shutdownTimeout: api.DefaultShutdownTimeout,
-	}
+	var readyChecker api.ReadyChecker
+	var monitorRepo api.MonitorRepository
+	var adminRepo api.AdminRepository
+	var clientAuth api.ClientAuthenticator
+	var dataStore *store.Store
 
-	for _, opt := range opts {
-		opt(appInstance)
-	}
-
-	if appInstance.server == nil {
-		var readyChecker api.ReadyChecker
-		if appInstance.db != nil {
-			readyChecker = appInstance.db
+	if database != nil {
+		readyChecker = database
+		if database.Pool() != nil {
+			dataStore = store.New(database.Pool())
+			monitorRepo = dataStore
+			adminRepo = dataStore
+			clientAuth = dataStore
 		}
-		var monitorRepo api.MonitorRepository
-		var adminRepo api.AdminRepository
-		var clientAuth api.ClientAuthenticator
-		if appInstance.store != nil {
-			monitorRepo = appInstance.store
-			adminRepo = appInstance.store
-			clientAuth = appInstance.store
-		}
-		appInstance.server = api.NewServer(cfg.AppAddr, logger,
-			api.WithAdminKey(cfg.AdminKey),
-			api.WithReadyChecker(readyChecker),
-			api.WithMonitorRepository(monitorRepo),
-			api.WithAdminRepository(adminRepo),
-			api.WithClientAuthenticator(clientAuth),
-			api.WithShutdownTimeout(appInstance.shutdownTimeout),
-		)
 	}
 
-	if appInstance.checker == nil {
-		appInstance.checker = checker.NewChecker(checker.NewSafeDialer())
-	}
+	shutdownTimeout := api.DefaultShutdownTimeout
+	server := api.NewServer(cfg.AppAddr, logger,
+		api.WithAdminKey(cfg.AdminKey),
+		api.WithReadyChecker(readyChecker),
+		api.WithMonitorRepository(monitorRepo),
+		api.WithAdminRepository(adminRepo),
+		api.WithClientAuthenticator(clientAuth),
+		api.WithShutdownTimeout(shutdownTimeout),
+	)
 
-	if appInstance.scheduler == nil && appInstance.store != nil {
-		sched, err := scheduler.New(
-			appInstance.store,
-			appInstance.checker,
+	var sched *scheduler.Scheduler
+	if dataStore != nil {
+		httpChecker := checker.NewChecker(checker.NewSafeDialer())
+		var err error
+		sched, err = scheduler.New(
+			dataStore,
+			httpChecker,
 			logger,
 			scheduler.WithWorkerCount(cfg.WorkerCount),
 			scheduler.WithPollInterval(cfg.SchedulerPollInterval),
-			scheduler.WithShutdownTimeout(appInstance.shutdownTimeout),
+			scheduler.WithShutdownTimeout(shutdownTimeout),
 		)
 		if err != nil {
 			return nil, fmt.Errorf("app: failed to initialize scheduler: %w", err)
 		}
-		appInstance.scheduler = sched
 	}
 
-	return appInstance, nil
+	return &App{
+		cfg:       cfg,
+		logger:    logger,
+		server:    server,
+		scheduler: sched,
+	}, nil
 }
 
 // Run executes the application lifecycle, coordinating the HTTP server and background

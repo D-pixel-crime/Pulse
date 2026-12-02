@@ -10,7 +10,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"pulse/internal/model"
 )
@@ -24,10 +23,6 @@ const (
 	// when computing claim_expires_at so a crashed instance does not hold work indefinitely.
 	DefaultClaimSafetyMarginSeconds = 30
 )
-
-type checkExecer interface {
-	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
-}
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -80,10 +75,6 @@ func (s *Store) Create(ctx context.Context, clientID uuid.UUID, m *model.Monitor
 	if s == nil || s.pool == nil {
 		return nil, errors.New("store pool must not be nil")
 	}
-	return s.createWithQuerier(ctx, s.pool, clientID, m)
-}
-
-func (s *Store) createWithQuerier(ctx context.Context, q checkQuerier, clientID uuid.UUID, m *model.Monitor) (*model.Monitor, error) {
 	if clientID == uuid.Nil {
 		return nil, errors.New("client_id must not be nil")
 	}
@@ -132,7 +123,7 @@ func (s *Store) createWithQuerier(ctx context.Context, q checkQuerier, clientID 
 		          created_at, updated_at
 	`
 
-	created, err := scanMonitor(q.QueryRow(ctx, query,
+	created, err := scanMonitor(s.pool.QueryRow(ctx, query,
 		m.ID, clientID, m.Name, m.URL, m.IntervalSeconds, m.TimeoutSeconds,
 		string(m.CurrentStatus), m.ConsecutiveFailures,
 		m.LastCheckedAt, m.LastSuccessAt,
@@ -183,10 +174,6 @@ func (s *Store) List(ctx context.Context, clientID uuid.UUID, limit int, cursor 
 	if s == nil || s.pool == nil {
 		return nil, nil, errors.New("store pool must not be nil")
 	}
-	return s.listWithQuerier(ctx, s.pool, clientID, limit, cursor)
-}
-
-func (s *Store) listWithQuerier(ctx context.Context, q checkQuerier, clientID uuid.UUID, limit int, cursor *model.MonitorCursor) ([]*model.Monitor, *string, error) {
 	if clientID == uuid.Nil {
 		return nil, nil, errors.New("client_id must not be nil")
 	}
@@ -217,7 +204,7 @@ func (s *Store) listWithQuerier(ctx context.Context, q checkQuerier, clientID uu
 			ORDER BY created_at DESC, id DESC
 			LIMIT $2
 		`
-		rows, err = q.Query(ctx, listMonitorsSQL, clientID, fetchLimit)
+		rows, err = s.pool.Query(ctx, listMonitorsSQL, clientID, fetchLimit)
 	} else {
 		const listMonitorsWithCursorSQL = `
 			SELECT id, client_id, name, url, interval_seconds, timeout_seconds,
@@ -230,7 +217,7 @@ func (s *Store) listWithQuerier(ctx context.Context, q checkQuerier, clientID uu
 			ORDER BY created_at DESC, id DESC
 			LIMIT $4
 		`
-		rows, err = q.Query(ctx, listMonitorsWithCursorSQL, clientID, cursor.CreatedAt.UTC(), cursor.ID, fetchLimit)
+		rows, err = s.pool.Query(ctx, listMonitorsWithCursorSQL, clientID, cursor.CreatedAt.UTC(), cursor.ID, fetchLimit)
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to query monitors: %w", err)
@@ -270,10 +257,6 @@ func (s *Store) ClaimDueMonitors(ctx context.Context, limit int) ([]model.Claime
 	if s == nil || s.pool == nil {
 		return nil, errors.New("store pool must not be nil")
 	}
-	return s.claimDueMonitorsWithQuerier(ctx, s.pool, limit)
-}
-
-func (s *Store) claimDueMonitorsWithQuerier(ctx context.Context, q checkQuerier, limit int) ([]model.ClaimedMonitor, error) {
 	if limit < 0 {
 		return nil, fmt.Errorf("limit must not be negative, got %d", limit)
 	}
@@ -313,7 +296,7 @@ func (s *Store) claimDueMonitorsWithQuerier(ctx context.Context, q checkQuerier,
 		          m.claim_token, m.claim_expires_at
 	`
 
-	rows, err := q.Query(ctx, claimDueMonitorsSQL, limit, DefaultClaimSafetyMarginSeconds)
+	rows, err := s.pool.Query(ctx, claimDueMonitorsSQL, limit, DefaultClaimSafetyMarginSeconds)
 	if err != nil {
 		return nil, fmt.Errorf("failed to claim due monitors: %w", err)
 	}
@@ -351,10 +334,6 @@ func (s *Store) ReleaseClaim(ctx context.Context, monitorID, claimToken uuid.UUI
 	if s == nil || s.pool == nil {
 		return false, errors.New("store pool must not be nil")
 	}
-	return s.releaseClaimWithExecer(ctx, s.pool, monitorID, claimToken)
-}
-
-func (s *Store) releaseClaimWithExecer(ctx context.Context, ex checkExecer, monitorID, claimToken uuid.UUID) (bool, error) {
 	if monitorID == uuid.Nil {
 		return false, errors.New("monitor_id must not be nil")
 	}
@@ -370,7 +349,7 @@ func (s *Store) releaseClaimWithExecer(ctx context.Context, ex checkExecer, moni
 		  AND claim_token = $2
 	`
 
-	tag, err := ex.Exec(ctx, releaseClaimSQL, monitorID, claimToken)
+	tag, err := s.pool.Exec(ctx, releaseClaimSQL, monitorID, claimToken)
 	if err != nil {
 		return false, fmt.Errorf("failed to release monitor claim: %w", err)
 	}

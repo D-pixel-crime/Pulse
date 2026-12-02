@@ -15,6 +15,23 @@ import (
 	"pulse/internal/model"
 )
 
+func validateAPIKeyInput(keyID uuid.UUID, keyName string, keyHash []byte) (string, error) {
+	keyName = strings.TrimSpace(keyName)
+	if keyName == "" {
+		return "", errors.New("api key name must not be empty")
+	}
+	if utf8.RuneCountInString(keyName) > model.MaxAPIKeyNameLength {
+		return "", fmt.Errorf("api key name must not exceed %d characters", model.MaxAPIKeyNameLength)
+	}
+	if keyID == uuid.Nil {
+		return "", errors.New("api key id must not be nil")
+	}
+	if len(keyHash) != sha256.Size {
+		return "", fmt.Errorf("api key hash must be %d bytes", sha256.Size)
+	}
+	return keyName, nil
+}
+
 // CreateClientWithKey atomically creates a new client and its initial API key hash in a single transaction.
 // Only the SHA-256 hash of the key is persisted; the plaintext key is never stored.
 func (s *Store) CreateClientWithKey(
@@ -36,19 +53,9 @@ func (s *Store) CreateClientWithKey(
 		return nil, nil, fmt.Errorf("client name must not exceed %d characters", model.MaxClientNameLength)
 	}
 
-	keyName = strings.TrimSpace(keyName)
-	if keyName == "" {
-		return nil, nil, errors.New("api key name must not be empty")
-	}
-	if utf8.RuneCountInString(keyName) > model.MaxAPIKeyNameLength {
-		return nil, nil, fmt.Errorf("api key name must not exceed %d characters", model.MaxAPIKeyNameLength)
-	}
-
-	if keyID == uuid.Nil {
-		return nil, nil, errors.New("api key id must not be nil")
-	}
-	if len(keyHash) != sha256.Size {
-		return nil, nil, fmt.Errorf("api key hash must be %d bytes", sha256.Size)
+	keyName, err := validateAPIKeyInput(keyID, keyName, keyHash)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -119,19 +126,9 @@ func (s *Store) CreateAPIKey(
 	if clientID == uuid.Nil {
 		return nil, errors.New("client_id must not be nil")
 	}
-	if keyID == uuid.Nil {
-		return nil, errors.New("api key id must not be nil")
-	}
-
-	keyName = strings.TrimSpace(keyName)
-	if keyName == "" {
-		return nil, errors.New("api key name must not be empty")
-	}
-	if utf8.RuneCountInString(keyName) > model.MaxAPIKeyNameLength {
-		return nil, fmt.Errorf("api key name must not exceed %d characters", model.MaxAPIKeyNameLength)
-	}
-	if len(keyHash) != sha256.Size {
-		return nil, fmt.Errorf("api key hash must be %d bytes", sha256.Size)
+	keyName, err := validateAPIKeyInput(keyID, keyName, keyHash)
+	if err != nil {
+		return nil, err
 	}
 
 	const insertKeyForExistingClientSQL = `

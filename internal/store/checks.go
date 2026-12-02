@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"pulse/internal/model"
 )
@@ -32,40 +31,6 @@ type RecordCheckParams struct {
 type RecordCheckOutput struct {
 	CheckResult *model.CheckResult
 	Monitor     *model.Monitor
-}
-
-type checkTx interface {
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
-	Commit(ctx context.Context) error
-	Rollback(ctx context.Context) error
-}
-
-type checkQuerier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
-}
-
-// RecordCheckResult persists a completed check observation in check_results and updates
-// the monitor's health state and next_check_at in a single short PostgreSQL transaction.
-//
-// If either SQL operation or commit fails, the transaction is rolled back so neither
-// the check_results row nor the monitor state/next_check_at update is persisted,
-// leaving the monitor due for a subsequent scheduler pass.
-func (s *Store) RecordCheckResult(ctx context.Context, params RecordCheckParams) (*RecordCheckOutput, error) {
-	if s == nil || s.pool == nil {
-		return nil, errors.New("store pool must not be nil")
-	}
-	if err := validateRecordCheckParams(params); err != nil {
-		return nil, err
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to begin check persistence transaction: %w", err)
-	}
-
-	return s.recordCheckResultTx(ctx, tx, params, nil)
 }
 
 func validateRecordCheckParams(params RecordCheckParams) error {
@@ -96,14 +61,23 @@ func sanitizePersistedErrorMessage(msg *string) *string {
 	return &s
 }
 
-func (s *Store) recordCheckResultTx(
-	ctx context.Context,
-	tx checkTx,
-	params RecordCheckParams,
-	afterInsert func(context.Context, checkTx) error,
-) (*RecordCheckOutput, error) {
+// RecordCheckResult persists a completed check observation in check_results and updates
+// the monitor's health state and next_check_at in a single short PostgreSQL transaction.
+//
+// If either SQL operation or commit fails, the transaction is rolled back so neither
+// the check_results row nor the monitor state/next_check_at update is persisted,
+// leaving the monitor due for a subsequent scheduler pass.
+func (s *Store) RecordCheckResult(ctx context.Context, params RecordCheckParams) (*RecordCheckOutput, error) {
+	if s == nil || s.pool == nil {
+		return nil, errors.New("store pool must not be nil")
+	}
 	if err := validateRecordCheckParams(params); err != nil {
 		return nil, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to begin check persistence transaction: %w", err)
 	}
 
 	committed := false
@@ -131,7 +105,7 @@ func (s *Store) recordCheckResultTx(
 	var currentClaimToken *uuid.UUID
 	var currentClaimExpiresAt *time.Time
 	var dbClock time.Time
-	err := tx.QueryRow(ctx, selectMonitorForUpdateSQL, params.MonitorID).Scan(
+	err = tx.QueryRow(ctx, selectMonitorForUpdateSQL, params.MonitorID).Scan(
 		&current.ID, &current.Name, &current.URL, &current.IntervalSeconds, &current.TimeoutSeconds,
 		&currentStatus, &current.ConsecutiveFailures,
 		&current.LastCheckedAt, &current.LastSuccessAt, &current.NextCheckAt,
@@ -203,12 +177,6 @@ func (s *Store) recordCheckResultTx(
 		return nil, fmt.Errorf("failed to insert check_result: %w", err)
 	}
 
-	if afterInsert != nil {
-		if err := afterInsert(ctx, tx); err != nil {
-			return nil, err
-		}
-	}
-
 	const updateMonitorHealthSQL = `
 		WITH db_clock AS MATERIALIZED (
 			SELECT clock_timestamp() AS current_time
@@ -272,10 +240,6 @@ func (s *Store) ListChecks(ctx context.Context, clientID, monitorID uuid.UUID, l
 	if s == nil || s.pool == nil {
 		return nil, errors.New("store pool must not be nil")
 	}
-	return s.listChecksWithQuerier(ctx, s.pool, clientID, monitorID, limit)
-}
-
-func (s *Store) listChecksWithQuerier(ctx context.Context, q checkQuerier, clientID, monitorID uuid.UUID, limit int) ([]*model.CheckResult, error) {
 	if clientID == uuid.Nil {
 		return nil, errors.New("client_id must not be nil")
 	}
@@ -285,7 +249,7 @@ func (s *Store) listChecksWithQuerier(ctx context.Context, q checkQuerier, clien
 
 	const checkMonitorExistsSQL = `SELECT 1 FROM monitors WHERE id = $1 AND client_id = $2`
 	var exists int
-	if err := q.QueryRow(ctx, checkMonitorExistsSQL, monitorID, clientID).Scan(&exists); err != nil {
+	if err := s.pool.QueryRow(ctx, checkMonitorExistsSQL, monitorID, clientID).Scan(&exists); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
@@ -301,7 +265,7 @@ func (s *Store) listChecksWithQuerier(ctx context.Context, q checkQuerier, clien
 		LIMIT $3
 	`
 
-	rows, err := q.Query(ctx, listChecksSQL, monitorID, clientID, limit)
+	rows, err := s.pool.Query(ctx, listChecksSQL, monitorID, clientID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query check results: %w", err)
 	}
@@ -340,10 +304,6 @@ func (s *Store) GetMonitorStats(ctx context.Context, clientID, monitorID uuid.UU
 	if s == nil || s.pool == nil {
 		return nil, errors.New("store pool must not be nil")
 	}
-	return s.getMonitorStatsWithQuerier(ctx, s.pool, clientID, monitorID, hours)
-}
-
-func (s *Store) getMonitorStatsWithQuerier(ctx context.Context, q checkQuerier, clientID, monitorID uuid.UUID, hours int) (*model.MonitorStats, error) {
 	if clientID == uuid.Nil {
 		return nil, errors.New("client_id must not be nil")
 	}
@@ -369,7 +329,7 @@ func (s *Store) getMonitorStatsWithQuerier(ctx context.Context, q checkQuerier, 
 	stats := &model.MonitorStats{
 		WindowHours: hours,
 	}
-	err := q.QueryRow(ctx, statsSQL, monitorID, clientID, hours).Scan(
+	err := s.pool.QueryRow(ctx, statsSQL, monitorID, clientID, hours).Scan(
 		&stats.MonitorID,
 		&stats.TotalChecks,
 		&stats.SuccessfulChecks,
